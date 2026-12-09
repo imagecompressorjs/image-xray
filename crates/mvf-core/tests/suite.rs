@@ -108,6 +108,20 @@ fn test_plte_trns_and_rgb_trns_hidden_alpha_zero_detection_and_scrub() {
     let (rgba2, _, _) = decode_clean_rgba(&cleaned2.png_bytes);
     assert_eq!(&rgba2[far_rgba..far_rgba + 4], &[0, 0, 0, 0]);
     assert_eq!(&rgba2[d1_off..d1_off + 4], &[200, 40, 30, 0]);
+
+    // 3. Color Type 0: Grayscale 8-bit + 2-byte BE single-key tRNS
+    let gray_trns_png = synthetic::png_gray_trns_hidden();
+    let rep3 = inspect(&gray_trns_png, &limits, &opts).unwrap();
+    assert!(rep3.forensics.has_trns);
+    assert_eq!(rep3.xray.zero_alpha_pixel_count, 15);
+    assert_eq!(rep3.xray.zero_alpha_non_uniform_rgb_count, 15);
+    let raw3 = &rep3.xray.buffers.as_ref().unwrap().raw_rgb_alpha_stripped;
+    assert_eq!(&raw3[far_off..far_off + 3], &[128, 128, 128]);
+
+    let cleaned3 = design_clean(&gray_trns_png, &limits).unwrap();
+    let (rgba3, _, _) = decode_clean_rgba(&cleaned3.png_bytes);
+    assert_eq!(&rgba3[far_rgba..far_rgba + 4], &[0, 0, 0, 0]);
+    assert_eq!(&rgba3[d1_off..d1_off + 4], &[210, 210, 210, 0]);
 }
 
 #[test]
@@ -119,23 +133,26 @@ fn test_16bit_png_deterministic_integer_rounding_vs_strip16() {
     assert_eq!((w, h), (4, 1));
 
     // Pixel 0: [0x0080, 0x0081, 0x00FF, 0xFFFF] -> rounded [0, 1, 1, 255]
-    // STRIP_16 truncation would have produced [0, 0, 0, 255].
+    // STRIP_16 truncation would have produced [0, 0, 0, 255] (rounds UP vs STRIP_16).
     assert_eq!(&rgba[0..4], &[0, 1, 1, 255]);
     assert_ne!(rgba[1], (0x0081u16 >> 8) as u8);
     assert_ne!(rgba[2], (0x00FFu16 >> 8) as u8);
 
-    // Pixel 1: [0x0180, 0x0182, 0x7FFF, 0xFFFF] -> rounded [1, 2, 127, 255]
-    // STRIP_16 truncation would have produced [1, 1, 127, 255].
-    assert_eq!(&rgba[4..8], &[1, 2, 127, 255]);
+    // Pixel 1: [0x0180, 0x0182, 0x40E0, 0xFFFF] -> rounded [1, 2, 65, 255]
+    // STRIP_16 truncation would have produced [1, 1, 64, 255] (rounds UP vs STRIP_16).
+    assert_eq!(&rgba[4..8], &[1, 2, 65, 255]);
     assert_ne!(rgba[5], (0x0182u16 >> 8) as u8);
+    assert_ne!(rgba[6], (0x40E0u16 >> 8) as u8);
 
-    // Pixel 2: [0x8000, 0x80FF, 0xFF7F, 0xFFFF] -> rounded [128, 129, 255, 255]
-    // STRIP_16 truncation would have produced [128, 128, 255, 255].
-    assert_eq!(&rgba[8..12], &[128, 129, 255, 255]);
-    assert_ne!(rgba[9], (0x80FFu16 >> 8) as u8);
+    // Pixel 2: [0x7FFF, 0x8000, 0xFF00, 0xFFFF] -> rounded [127, 128, 254, 255]
+    // STRIP_16 truncation would have produced [127, 128, 255, 255] (rounds DOWN vs STRIP_16).
+    assert_eq!(&rgba[8..12], &[127, 128, 254, 255]);
+    assert_ne!(rgba[10], (0xFF00u16 >> 8) as u8);
 
-    // Pixel 3: [0x0000, 0x4000, 0xC000, 0xFFFF] -> rounded [0, 64, 192, 255]
-    assert_eq!(&rgba[12..16], &[0, 64, 192, 255]);
+    // Pixel 3: [0x0000, 0x4000, 0xC000, 0xFFFF] -> rounded [0, 64, 191, 255]
+    // STRIP_16 truncation would have produced [0, 64, 192, 255] (rounds DOWN vs STRIP_16).
+    assert_eq!(&rgba[12..16], &[0, 64, 191, 255]);
+    assert_ne!(rgba[14], (0xC000u16 >> 8) as u8);
 }
 
 #[test]

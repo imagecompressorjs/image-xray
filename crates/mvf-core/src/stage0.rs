@@ -31,6 +31,7 @@ pub struct ColorChunkCounts {
 pub struct Stage0Result {
     pub forensics: ForensicReport,
     pub icc_profile: Option<Vec<u8>>,
+    pub raw_trns: Option<Vec<u8>>,
     pub is_adobe_ycck: bool,
     pub color_counts: ColorChunkCounts,
 }
@@ -251,6 +252,7 @@ fn scan_png(input: &[u8], limits: &LimitsConfig) -> Result<Stage0Result, MvfErro
 
     let mut cicp: Option<CicpInfo> = None;
     let mut icc_profile: Option<Vec<u8>> = None;
+    let mut raw_trns: Option<Vec<u8>> = None;
     let mut has_srgb_chunk = false;
     let mut srgb_rendering_intent: Option<u8> = None;
     let mut gama: Option<u32> = None;
@@ -423,6 +425,9 @@ fn scan_png(input: &[u8], limits: &LimitsConfig) -> Result<Stage0Result, MvfErro
             }
             b"tRNS" => {
                 has_trns = true;
+                if raw_trns.is_none() && length <= 256 {
+                    raw_trns = Some(payload.to_vec());
+                }
             }
             b"acTL" | b"fcTL" | b"fdAT" => {
                 is_apng = true;
@@ -690,6 +695,7 @@ fn scan_png(input: &[u8], limits: &LimitsConfig) -> Result<Stage0Result, MvfErro
     Ok(Stage0Result {
         forensics,
         icc_profile,
+        raw_trns,
         is_adobe_ycck: false,
         color_counts,
     })
@@ -986,6 +992,7 @@ fn scan_jpeg(input: &[u8], limits: &LimitsConfig) -> Result<Stage0Result, MvfErr
     Ok(Stage0Result {
         forensics,
         icc_profile,
+        raw_trns: None,
         is_adobe_ycck,
         color_counts,
     })

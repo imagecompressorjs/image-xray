@@ -73,12 +73,16 @@ pub fn decode_to_straight_rgba(
         .ok_or_else(|| MvfError::CorruptContainer("clean container bounds invalid".to_string()))?;
 
     match stage0.forensics.format {
-        ImageFormat::Png => decode_png(clean_slice, limits),
+        ImageFormat::Png => decode_png(clean_slice, stage0, limits),
         ImageFormat::Jpeg => decode_jpeg(clean_slice, stage0, limits),
     }
 }
 
-fn decode_png(clean_slice: &[u8], limits: &LimitsConfig) -> Result<DecodedImage, MvfError> {
+fn decode_png(
+    clean_slice: &[u8],
+    stage0: &Stage0Result,
+    limits: &LimitsConfig,
+) -> Result<DecodedImage, MvfError> {
     let mut png_limits = png::Limits::default();
     // Generous but bounded limit: 16-bit RGBA = 8 bytes/pixel + decoder overhead.
     png_limits.bytes = (limits.max_pixels as usize)
@@ -99,7 +103,10 @@ fn decode_png(clean_slice: &[u8], limits: &LimitsConfig) -> Result<DecodedImage,
     let color_type = reader.info().color_type;
     let bit_depth = reader.info().bit_depth;
     let palette = reader.info().palette.as_deref().map(|p| p.to_vec());
-    let trns = reader.info().trns.as_deref().map(|t| t.to_vec());
+    // Use Stage 0's raw spec-exact tRNS payload (2-byte BE u16 for Type 0, 6-byte three BE u16s
+    // for Type 2, and 1-byte alpha entries for Type 3) rather than `png` crate's `info.trns`,
+    // which compacts 8-bit/sub-byte Type 0/2 keys down to 1 or 3 bytes.
+    let trns = stage0.raw_trns.as_deref();
 
     stage0::validate_dimensions(width, height, limits)?;
 
@@ -153,7 +160,6 @@ fn decode_png(clean_slice: &[u8], limits: &LimitsConfig) -> Result<DecodedImage,
         // Color Type 0: Grayscale (1, 2, 4, 8, 16-bit) + optional 2-byte single-key tRNS.
         (png::ColorType::Grayscale, png::BitDepth::One | png::BitDepth::Two | png::BitDepth::Four) => {
             let key = trns
-                .as_deref()
                 .filter(|t| t.len() >= 2)
                 .map(|t| u16::from_be_bytes([t[0], t[1]]));
             let bd = depth_bits as u8;
@@ -174,7 +180,6 @@ fn decode_png(clean_slice: &[u8], limits: &LimitsConfig) -> Result<DecodedImage,
         }
         (png::ColorType::Grayscale, png::BitDepth::Eight) => {
             let key = trns
-                .as_deref()
                 .filter(|t| t.len() >= 2)
                 .map(|t| u16::from_be_bytes([t[0], t[1]]));
             for y in 0..h {
@@ -193,7 +198,6 @@ fn decode_png(clean_slice: &[u8], limits: &LimitsConfig) -> Result<DecodedImage,
         }
         (png::ColorType::Grayscale, png::BitDepth::Sixteen) => {
             let key = trns
-                .as_deref()
                 .filter(|t| t.len() >= 2)
                 .map(|t| u16::from_be_bytes([t[0], t[1]]));
             for y in 0..h {
@@ -213,7 +217,7 @@ fn decode_png(clean_slice: &[u8], limits: &LimitsConfig) -> Result<DecodedImage,
         }
         // Color Type 2: Truecolor RGB (8, 16-bit) + optional 6-byte single-key tRNS.
         (png::ColorType::Rgb, png::BitDepth::Eight) => {
-            let key = trns.as_deref().filter(|t| t.len() >= 6).map(|t| {
+            let key = trns.filter(|t| t.len() >= 6).map(|t| {
                 (
                     u16::from_be_bytes([t[0], t[1]]),
                     u16::from_be_bytes([t[2], t[3]]),
@@ -241,7 +245,7 @@ fn decode_png(clean_slice: &[u8], limits: &LimitsConfig) -> Result<DecodedImage,
             }
         }
         (png::ColorType::Rgb, png::BitDepth::Sixteen) => {
-            let key = trns.as_deref().filter(|t| t.len() >= 6).map(|t| {
+            let key = trns.filter(|t| t.len() >= 6).map(|t| {
                 (
                     u16::from_be_bytes([t[0], t[1]]),
                     u16::from_be_bytes([t[2], t[3]]),
@@ -272,7 +276,7 @@ fn decode_png(clean_slice: &[u8], limits: &LimitsConfig) -> Result<DecodedImage,
             let pal = palette
                 .as_deref()
                 .ok_or_else(|| MvfError::DecodeError("indexed PNG missing PLTE chunk".to_string()))?;
-            let trns_slice = trns.as_deref().unwrap_or(&[]);
+            let trns_slice = trns.unwrap_or(&[]);
             let num_entries = pal.len() / 3;
             let bd = depth_bits as u8;
             for y in 0..h {

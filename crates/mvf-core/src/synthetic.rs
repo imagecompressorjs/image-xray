@@ -341,15 +341,34 @@ pub fn png_rgb_trns_hidden_rgb() -> Vec<u8> {
     )
 }
 
-/// 5. 16-bit RGBA PNG containing boundary values to verify deterministic integer rounding vs STRIP_16.
+/// 4b. Grayscale + single-key tRNS (Color Type 0, 8-bit) PNG with 2-byte BE key `128`.
+pub fn png_gray_trns_hidden() -> Vec<u8> {
+    let ihdr = make_ihdr(4, 4, 8, 0);
+    // 2-byte BE tRNS key: Gray = 128
+    let trns: [u8; 2] = [0, 128];
+    let mut gray = vec![128u8; 16];
+    gray[0] = 210; // Top-left pixel opaque; remaining 15 pixels match tRNS key 128 -> alpha 0.
+    let idat = compress_unfiltered_rows(&gray, 4, 4);
+    build_raw_png(
+        &[
+            (b"IHDR", &ihdr),
+            (b"tRNS", &trns),
+            (b"IDAT", &idat),
+            (b"IEND", &[]),
+        ],
+        &[],
+    )
+}
+
+/// 5. 16-bit RGBA PNG containing boundary values separating deterministic integer rounding from STRIP_16 in both directions.
 pub fn png_16bit_rounding() -> Vec<u8> {
     // 4x1 16-bit RGBA PNG
     let ihdr = make_ihdr(4, 1, 16, 6);
     let samples: [[u16; 4]; 4] = [
-        [0x0080, 0x0081, 0x00FF, 0xFFFF], // R: 0, G: 1 (STRIP_16=0), B: 1 (STRIP_16=0), A: 255
-        [0x0180, 0x0182, 0x7FFF, 0xFFFF], // R: 1, G: 2 (STRIP_16=1), B: 127, A: 255
-        [0x8000, 0x80FF, 0xFF7F, 0xFFFF], // R: 128, G: 129 (STRIP_16=128), B: 255 (STRIP_16=255), A: 255
-        [0x0000, 0x4000, 0xC000, 0xFFFF], // R: 0, G: 64, B: 192, A: 255
+        [0x0080, 0x0081, 0x00FF, 0xFFFF], // rounded: [0, 1, 1, 255];    STRIP_16: [0, 0, 0, 255]
+        [0x0180, 0x0182, 0x40E0, 0xFFFF], // rounded: [1, 2, 65, 255];   STRIP_16: [1, 1, 64, 255]
+        [0x7FFF, 0x8000, 0xFF00, 0xFFFF], // rounded: [127, 128, 254, 255]; STRIP_16: [127, 128, 255, 255]
+        [0x0000, 0x4000, 0xC000, 0xFFFF], // rounded: [0, 64, 191, 255]; STRIP_16: [0, 64, 192, 255]
     ];
     let mut raw_row = Vec::with_capacity(4 * 8);
     for px in &samples {

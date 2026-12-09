@@ -1,0 +1,21 @@
+[package]
+name = "mvf-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure-Rust, WASM-ready, unsafe-forbid image Stage 0 guard, X-Ray inspector, and deterministic cleaner"
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[dependencies]
+png = "0.18.1"
+zune-jpeg = "0.5.15"
+zune-core = "0.5"
+moxcms = "0.9.2"
+miniz_oxide = "0.9.1"
+crc32fast = "1.5.6"
+serde = { version = "1", features = ["derive"], optional = true }

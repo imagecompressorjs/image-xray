@@ -1,5 +1,5 @@
 use mvf_core::{
-    ai_safe_export, decode, design_clean, inspect, stage0, synthetic, AiSafeOptions,
+    ai_safe_export, decode, design_clean, exif, inspect, stage0, synthetic, AiSafeOptions,
     ColorConflict, InspectOptions, LimitsConfig, MvfError,
 };
 
@@ -428,5 +428,178 @@ fn test_bit_exact_idempotence_phys_preservation_and_downscale_short_circuit() {
     assert_eq!(
         icc_dc1.png_bytes, icc_dc2.png_bytes,
         "ICC-baked design_clean must be bit-exact idempotent"
+    );
+}
+
+/// Helper to push a single 12-byte TIFF IFD entry in either little-endian (`II`) or big-endian (`MM`).
+fn push_tiff_entry(
+    buf: &mut Vec<u8>,
+    little_endian: bool,
+    tag: u16,
+    field_type: u16,
+    count: u32,
+    value_u32: u32,
+) {
+    if little_endian {
+        buf.extend_from_slice(&tag.to_le_bytes());
+        buf.extend_from_slice(&field_type.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+        buf.extend_from_slice(&value_u32.to_le_bytes());
+    } else {
+        buf.extend_from_slice(&tag.to_be_bytes());
+        buf.extend_from_slice(&field_type.to_be_bytes());
+        buf.extend_from_slice(&count.to_be_bytes());
+        buf.extend_from_slice(&value_u32.to_be_bytes());
+    }
+}
+
+/// Helper to push a SHORT (type=3, count=1) TIFF IFD entry with proper left-justified 4-byte value field.
+fn push_tiff_short_entry(buf: &mut Vec<u8>, little_endian: bool, tag: u16, val: u16) {
+    if little_endian {
+        buf.extend_from_slice(&tag.to_le_bytes());
+        buf.extend_from_slice(&3u16.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+    } else {
+        buf.extend_from_slice(&tag.to_be_bytes());
+        buf.extend_from_slice(&3u16.to_be_bytes());
+        buf.extend_from_slice(&1u32.to_be_bytes());
+        buf.extend_from_slice(&val.to_be_bytes());
+        buf.extend_from_slice(&0u16.to_be_bytes());
+    }
+}
+
+#[test]
+fn test_linear_exif_chains_canon_ii_and_kodak_mm_plus_multihop_cycle() {
+    let limits = LimitsConfig::default();
+
+    // 1. Canon PowerShot S30 (2).jpg layout:
+    //    endian=II, magic=42, tiff_len=1352, IFD0 off=8 (10 tags, orient=1, next_ifd_off=0),
+    //    plus an ExifIFD sub-IFD (0x8769) at offset 300 whose trailer omits next_ifd=0 and holds
+    //    non-zero payload bytes (which previously triggered a false-positive EXIF_CYCLE).
+    let mut canon_tiff = Vec::with_capacity(1352);
+    canon_tiff.extend_from_slice(b"II");
+    canon_tiff.extend_from_slice(&42u16.to_le_bytes());
+    canon_tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset = 8
+    canon_tiff.extend_from_slice(&10u16.to_le_bytes()); // 10 tags in IFD0
+    push_tiff_entry(&mut canon_tiff, true, 0x010F, 2, 6, 200); // Make
+    push_tiff_entry(&mut canon_tiff, true, 0x0110, 2, 16, 210); // Model
+    push_tiff_short_entry(&mut canon_tiff, true, 0x0112, 1); // Orientation = 1
+    push_tiff_entry(&mut canon_tiff, true, 0x011A, 5, 1, 240); // XResolution
+    push_tiff_entry(&mut canon_tiff, true, 0x011B, 5, 1, 248); // YResolution
+    push_tiff_short_entry(&mut canon_tiff, true, 0x0128, 2); // ResolutionUnit
+    push_tiff_entry(&mut canon_tiff, true, 0x0132, 2, 20, 256); // DateTime
+    push_tiff_short_entry(&mut canon_tiff, true, 0x0213, 1); // YCbCrPositioning
+    push_tiff_entry(&mut canon_tiff, true, 0x010E, 2, 4, 280); // ImageDescription
+    push_tiff_entry(&mut canon_tiff, true, 0x8769, 4, 1, 300); // ExifIFD -> offset 300
+    assert_eq!(canon_tiff.len(), 8 + 2 + 10 * 12);
+    canon_tiff.extend_from_slice(&0u32.to_le_bytes()); // next_ifd_off = 0
+    canon_tiff.resize(1352, 0);
+    // Populate sub-IFD at offset 300 with 1 entry followed immediately by non-zero data (8u32,
+    // or arbitrary ASCII) where a sub-IFD-walking parser would misread next_ifd=8 as a cycle.
+    canon_tiff[300..302].copy_from_slice(&1u16.to_le_bytes());
+    canon_tiff[302..304].copy_from_slice(&0x9000u16.to_le_bytes());
+    canon_tiff[304..306].copy_from_slice(&7u16.to_le_bytes());
+    canon_tiff[306..310].copy_from_slice(&4u32.to_le_bytes());
+    canon_tiff[310..314].copy_from_slice(b"0220");
+    canon_tiff[314..318].copy_from_slice(&8u32.to_le_bytes()); // non-zero bytes after sub-IFD
+
+    assert_eq!(exif::parse_tiff_orientation(&canon_tiff), Ok(1));
+
+    let mut canon_app1 = b"Exif\0\0".to_vec();
+    canon_app1.extend_from_slice(&canon_tiff);
+    let canon_jpg = synthetic::build_minimal_jpeg(16, 8, &[(0xE1, &canon_app1)], &[]);
+    let canon_rep = inspect(&canon_jpg, &limits, &InspectOptions::default()).unwrap();
+    assert!(canon_rep.forensics.has_exif);
+    assert_eq!(canon_rep.forensics.exif_orientation, 1);
+    assert_eq!(
+        (canon_rep.forensics.oriented_width, canon_rep.forensics.oriented_height),
+        (16, 8)
+    );
+    let canon_clean = design_clean(&canon_jpg, &limits).unwrap();
+    assert_eq!((canon_clean.width, canon_clean.height), (16, 8));
+
+    // 2. Kodak ProBack.jpg layout:
+    //    endian=MM, magic=42, IFD0 off=8 (14 tags, orient=6) -> IFD1 off=182 (14 tags, orient=3) -> next=0,
+    //    plus shared ExifIFD pointer (DAG) in both IFD0 and IFD1, an XMP APP1, and a secondary EXIF APP1.
+    let mut kodak_tiff = Vec::with_capacity(1024);
+    kodak_tiff.extend_from_slice(b"MM");
+    kodak_tiff.extend_from_slice(&42u16.to_be_bytes());
+    kodak_tiff.extend_from_slice(&8u32.to_be_bytes()); // IFD0 offset = 8
+    kodak_tiff.extend_from_slice(&14u16.to_be_bytes()); // 14 tags in IFD0
+    for i in 0..12u16 {
+        push_tiff_short_entry(&mut kodak_tiff, false, 0x0100 + i, 1);
+    }
+    push_tiff_short_entry(&mut kodak_tiff, false, 0x0112, 6); // Primary IFD0 Orientation = 6
+    push_tiff_entry(&mut kodak_tiff, false, 0x8769, 4, 1, 500); // ExifIFD -> offset 500
+    assert_eq!(kodak_tiff.len(), 178);
+    kodak_tiff.extend_from_slice(&182u32.to_be_bytes()); // next_ifd_off = 182
+    assert_eq!(kodak_tiff.len(), 182);
+
+    // IFD1 at offset 182 (14 tags, thumbnail Orientation = 3 MUST NOT overwrite IFD0's 6)
+    kodak_tiff.extend_from_slice(&14u16.to_be_bytes());
+    for i in 0..12u16 {
+        push_tiff_short_entry(&mut kodak_tiff, false, 0x0200 + i, 1);
+    }
+    push_tiff_short_entry(&mut kodak_tiff, false, 0x0112, 3); // Thumbnail IFD1 Orientation = 3
+    push_tiff_entry(&mut kodak_tiff, false, 0x8769, 4, 1, 500); // Shared DAG pointer to offset 500
+    assert_eq!(kodak_tiff.len(), 352);
+    kodak_tiff.extend_from_slice(&0u32.to_be_bytes()); // next_ifd_off = 0
+    kodak_tiff.resize(1024, 0);
+    // Corrupt/non-zero sub-IFD trailer at offset 500
+    kodak_tiff[500..502].copy_from_slice(&1000u16.to_be_bytes()); // > MAX_IFD_ENTRIES if walked
+
+    assert_eq!(exif::parse_tiff_orientation(&kodak_tiff), Ok(6));
+
+    let mut kodak_app1 = b"Exif\0\0".to_vec();
+    kodak_app1.extend_from_slice(&kodak_tiff);
+    let xmp_app1 = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta/>";
+    let mut secondary_exif_app1 = b"Exif\0\0".to_vec();
+    secondary_exif_app1.extend_from_slice(&synthetic::build_tiff_exif(8, false));
+
+    let kodak_jpg = synthetic::build_minimal_jpeg(
+        16,
+        8,
+        &[
+            (0xE1, xmp_app1),
+            (0xE1, &kodak_app1),
+            (0xE1, &secondary_exif_app1),
+        ],
+        &[],
+    );
+    let kodak_rep = inspect(&kodak_jpg, &limits, &InspectOptions::default()).unwrap();
+    assert!(kodak_rep.forensics.has_exif);
+    assert_eq!(kodak_rep.forensics.exif_orientation, 6);
+    assert_eq!(
+        (kodak_rep.forensics.oriented_width, kodak_rep.forensics.oriented_height),
+        (8, 16)
+    );
+    let kodak_clean = design_clean(&kodak_jpg, &limits).unwrap();
+    assert_eq!((kodak_clean.width, kodak_clean.height), (8, 16));
+
+    // 3. Genuine two-hop primary IFD cycle (IFD0 off=8 -> IFD1 off=26 -> IFD0 off=8) MUST fail closed.
+    let mut two_hop_cycle = Vec::new();
+    two_hop_cycle.extend_from_slice(b"MM");
+    two_hop_cycle.extend_from_slice(&42u16.to_be_bytes());
+    two_hop_cycle.extend_from_slice(&8u32.to_be_bytes()); // IFD0 = 8
+    two_hop_cycle.extend_from_slice(&1u16.to_be_bytes()); // 1 tag
+    push_tiff_short_entry(&mut two_hop_cycle, false, 0x0112, 1);
+    two_hop_cycle.extend_from_slice(&26u32.to_be_bytes()); // next_ifd = 26
+    assert_eq!(two_hop_cycle.len(), 26);
+    two_hop_cycle.extend_from_slice(&1u16.to_be_bytes()); // IFD1 at 26: 1 tag
+    push_tiff_short_entry(&mut two_hop_cycle, false, 0x0112, 1);
+    two_hop_cycle.extend_from_slice(&8u32.to_be_bytes()); // cycle back to IFD0 (8)
+
+    assert_eq!(
+        exif::parse_tiff_orientation(&two_hop_cycle),
+        Err(MvfError::ExifCycle)
+    );
+    let mut cycle_app1 = b"Exif\0\0".to_vec();
+    cycle_app1.extend_from_slice(&two_hop_cycle);
+    let cycle_jpg = synthetic::build_minimal_jpeg(8, 8, &[(0xE1, &cycle_app1)], &[]);
+    assert_eq!(
+        inspect(&cycle_jpg, &limits, &InspectOptions::default()).unwrap_err(),
+        MvfError::ExifCycle
     );
 }

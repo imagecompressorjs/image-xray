@@ -1,17 +1,11 @@
 use crate::types::MvfError;
 
-/// Maximum number of IFDs visited before failing closed as a cycle/chain defense.
+/// Maximum number of primary-chain IFDs visited before failing closed as a cycle/chain defense.
 const MAX_VISITED_IFDS: usize = 32;
-/// Maximum number of directory entries permitted inside a single IFD.
+/// Maximum number of directory entries scanned inside a single IFD.
 const MAX_IFD_ENTRIES: usize = 512;
-/// Maximum total tags inspected across all IFDs in a single TIFF payload.
-const MAX_TOTAL_TAGS: usize = 2_048;
 
 const TAG_ORIENTATION: u16 = 0x0112;
-const TAG_SUB_IFDS: u16 = 0x014A;
-const TAG_EXIF_IFD: u16 = 0x8769;
-const TAG_GPS_IFD: u16 = 0x8825;
-const TAG_INTEROP_IFD: u16 = 0xA005;
 
 #[inline]
 fn read_u16(data: &[u8], offset: usize, little_endian: bool) -> Option<u16> {
@@ -43,9 +37,14 @@ fn read_u32(data: &[u8], offset: usize, little_endian: bool) -> Option<u32> {
 /// - For PNG `eXIf` chunks, pass the chunk payload directly.
 /// - For JPEG `APP1` segments, strip the 6-byte `Exif\0\0` prefix first (see `parse_jpeg_app1_orientation`).
 ///
-/// Returns `Ok(1..=8)` (defaulting to `1` when Orientation is absent or malformed without a cycle),
-/// or `Err(MvfError::ExifCycle)` whenever an IFD next-pointer or sub-IFD pointer forms a cycle or
-/// exceeds hard structural bounds.
+/// Walks the primary linked TIFF IFD chain (`IFD0 -> IFD1 -> ... -> 0`) with fixed stack-allocated
+/// `visited` offset tracking (max `MAX_VISITED_IFDS`), extracting Orientation (`0x0112`) strictly
+/// from `IFD0` without chasing sub-IFD pointers (`ExifIFD`, `GPSIFD`, `InteropIFD`, `SubIFDs`)
+/// whose trailers frequently omit `next_ifd = 0` in real-world camera firmware.
+///
+/// Returns `Ok(1..=8)` (defaulting to `1` when Orientation is absent or truncated without a cycle),
+/// or `Err(MvfError::ExifCycle)` whenever the primary IFD `next_ifd` chain forms a pointer loop or
+/// exceeds `MAX_VISITED_IFDS`.
 pub fn parse_tiff_orientation(tiff: &[u8]) -> Result<u8, MvfError> {
     if tiff.len() < 8 {
         return Ok(1);
@@ -70,29 +69,19 @@ pub fn parse_tiff_orientation(tiff: &[u8]) -> Result<u8, MvfError> {
         _ => return Ok(1),
     };
 
-    // Fixed stack-allocated visited set and work stack (zero heap allocations).
+    // Fixed stack-allocated visited set for the primary IFD chain (zero heap allocations).
     let mut visited = [0u32; MAX_VISITED_IFDS];
     let mut visited_len: usize = 0;
 
-    // Each work item is (ifd_offset, is_ifd0). Only IFD0 defines primary image orientation.
-    let mut stack = [(0u32, false); MAX_VISITED_IFDS];
-    let mut stack_len: usize = 0;
-
-    stack[stack_len] = (ifd0_offset, true);
-    stack_len += 1;
-
+    let mut cur_offset = ifd0_offset;
+    let mut is_ifd0 = true;
     let mut orientation: u8 = 1;
-    let mut found_orientation = false;
-    let mut total_tags: usize = 0;
 
-    while stack_len > 0 {
-        stack_len -= 1;
-        let (ifd_offset, is_ifd0) = stack[stack_len];
-
-        // Cycle check against previously visited IFDs.
+    while cur_offset != 0 {
+        // Strict cycle detection: any previously visited primary-chain offset is a true loop.
         let mut idx = 0;
         while idx < visited_len {
-            if visited[idx] == ifd_offset {
+            if visited[idx] == cur_offset {
                 return Err(MvfError::ExifCycle);
             }
             idx += 1;
@@ -100,117 +89,76 @@ pub fn parse_tiff_orientation(tiff: &[u8]) -> Result<u8, MvfError> {
         if visited_len >= MAX_VISITED_IFDS {
             return Err(MvfError::ExifCycle);
         }
-        visited[visited_len] = ifd_offset;
+        visited[visited_len] = cur_offset;
         visited_len += 1;
 
-        let base = ifd_offset as usize;
+        let base = cur_offset as usize;
+        if base >= tiff.len() {
+            // Out-of-bounds trailing pointer (truncated EXIF), not a cycle.
+            break;
+        }
+
         let entry_count = match read_u16(tiff, base, little_endian) {
             Some(c) => c as usize,
-            None => continue,
+            None => break,
         };
-
         if entry_count > MAX_IFD_ENTRIES {
-            return Err(MvfError::ExifCycle);
+            // Corrupt/truncated non-cyclic IFD entry count; stop scanning safely.
+            break;
         }
 
         let entries_start = match base.checked_add(2) {
             Some(v) => v,
-            None => continue,
+            None => break,
         };
-
         let entries_bytes = match entry_count.checked_mul(12) {
             Some(v) => v,
-            None => return Err(MvfError::ExifCycle),
+            None => break,
         };
-
         let next_ifd_pos = match entries_start.checked_add(entries_bytes) {
             Some(v) => v,
-            None => return Err(MvfError::ExifCycle),
+            None => break,
         };
 
-        for i in 0..entry_count {
-            total_tags = total_tags.saturating_add(1);
-            if total_tags > MAX_TOTAL_TAGS {
-                return Err(MvfError::ExifCycle);
-            }
-
-            let entry_off = match i.checked_mul(12).and_then(|d| entries_start.checked_add(d)) {
-                Some(off) => off,
-                None => break,
-            };
-
-            let tag = match read_u16(tiff, entry_off, little_endian) {
-                Some(t) => t,
-                None => break,
-            };
-            let field_type = match read_u16(tiff, entry_off + 2, little_endian) {
-                Some(ft) => ft,
-                None => break,
-            };
-            let count = match read_u32(tiff, entry_off + 4, little_endian) {
-                Some(c) => c,
-                None => break,
-            };
-
-            // Primary image orientation lives strictly in IFD0, tag 0x0112, SHORT (3), count >= 1.
-            if is_ifd0 && !found_orientation && tag == TAG_ORIENTATION && field_type == 3 && count >= 1
-            {
-                if let Some(val) = read_u16(tiff, entry_off + 8, little_endian) {
-                    if (1..=8).contains(&val) {
-                        orientation = val as u8;
-                        found_orientation = true;
-                    }
+        // Primary image orientation lives strictly in IFD0, tag 0x0112, SHORT (3), count >= 1.
+        if is_ifd0 {
+            for i in 0..entry_count {
+                let entry_off = match i.checked_mul(12).and_then(|d| entries_start.checked_add(d)) {
+                    Some(off) => off,
+                    None => break,
+                };
+                let tag = match read_u16(tiff, entry_off, little_endian) {
+                    Some(t) => t,
+                    None => break,
+                };
+                if tag != TAG_ORIENTATION {
+                    continue;
                 }
-            }
-
-            // Follow sub-IFD pointer tags to detect hidden sub-IFD cycles.
-            if matches!(
-                tag,
-                TAG_EXIF_IFD | TAG_GPS_IFD | TAG_INTEROP_IFD | TAG_SUB_IFDS
-            ) && (field_type == 4 || field_type == 13)
-                && count == 1
-            {
-                if let Some(sub_off) = read_u32(tiff, entry_off + 8, little_endian) {
-                    if sub_off != 0 {
-                        // Immediate cycle detection against visited offsets.
-                        let mut v_idx = 0;
-                        while v_idx < visited_len {
-                            if visited[v_idx] == sub_off {
-                                return Err(MvfError::ExifCycle);
-                            }
-                            v_idx += 1;
-                        }
-                        if (sub_off as usize) < tiff.len() {
-                            if stack_len >= MAX_VISITED_IFDS {
-                                return Err(MvfError::ExifCycle);
-                            }
-                            stack[stack_len] = (sub_off, false);
-                            stack_len += 1;
+                let field_type = match read_u16(tiff, entry_off + 2, little_endian) {
+                    Some(ft) => ft,
+                    None => break,
+                };
+                let count = match read_u32(tiff, entry_off + 4, little_endian) {
+                    Some(c) => c,
+                    None => break,
+                };
+                if field_type == 3 && count >= 1 {
+                    if let Some(val) = read_u16(tiff, entry_off + 8, little_endian) {
+                        if (1..=8).contains(&val) {
+                            orientation = val as u8;
+                            break;
                         }
                     }
                 }
             }
         }
 
-        // Follow the chained next-IFD pointer immediately after the entries table.
-        if let Some(next_ifd) = read_u32(tiff, next_ifd_pos, little_endian) {
-            if next_ifd != 0 {
-                let mut v_idx = 0;
-                while v_idx < visited_len {
-                    if visited[v_idx] == next_ifd {
-                        return Err(MvfError::ExifCycle);
-                    }
-                    v_idx += 1;
-                }
-                if (next_ifd as usize) < tiff.len() {
-                    if stack_len >= MAX_VISITED_IFDS {
-                        return Err(MvfError::ExifCycle);
-                    }
-                    stack[stack_len] = (next_ifd, false);
-                    stack_len += 1;
-                }
-            }
-        }
+        // Advance along the primary linked IFD chain (IFD0 -> IFD1 -> ... -> 0).
+        cur_offset = match read_u32(tiff, next_ifd_pos, little_endian) {
+            Some(next) => next,
+            None => break,
+        };
+        is_ifd0 = false;
     }
 
     Ok(orientation)

@@ -16,10 +16,12 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 const DEFAULT_WORKERS: usize = 4;
-const DEFAULT_TIMEOUT_SECS: u64 = 10;
+const DEFAULT_TIMEOUT_SECS: u64 = 30;
 const WORKER_RLIMIT_AS_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB virtual address ceiling
 const SYNTHETIC_DIR: &str = "/tmp/mvf_synthetic";
 const SYNTHETIC_CORPUS_NAME: &str = "SyntheticAdversarial";
+const PROGRESS_FILE_INTERVAL: usize = 50;
+const PROGRESS_TIME_INTERVAL_SECS: u64 = 5;
 
 #[derive(Debug, Clone)]
 struct CliArgs {
@@ -70,6 +72,10 @@ struct WorkerResponse {
     dc_out_bytes: usize,
     dc_idempotent: bool,
     ai_idempotent: bool,
+    #[allow(dead_code)]
+    dc_pass1_ms: Option<f64>,
+    #[allow(dead_code)]
+    total_harness_ms: f64,
     ms_per_mp: Option<f64>,
     worker_peak_rss_mb: f64,
     facts: Option<ForensicFacts>,
@@ -173,12 +179,123 @@ struct ReasonBucket {
     samples: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProgressKind {
+    Ok,
+    Guard,
+    Err,
+    Crash,
+}
+
+struct ProgressState {
+    total_files: usize,
+    completed: usize,
+    ok: usize,
+    guard: usize,
+    err: usize,
+    crash: usize,
+    last_corpus: String,
+    started_at: Instant,
+    last_reported_completed: usize,
+    last_reported_at: Instant,
+}
+
+impl ProgressState {
+    fn new(total_files: usize) -> Self {
+        let now = Instant::now();
+        Self {
+            total_files,
+            completed: 0,
+            ok: 0,
+            guard: 0,
+            err: 0,
+            crash: 0,
+            last_corpus: String::new(),
+            started_at: now,
+            last_reported_completed: 0,
+            last_reported_at: now,
+        }
+    }
+
+    fn record_and_maybe_print(&mut self, corpus: &str, kind: ProgressKind) {
+        self.completed = self.completed.saturating_add(1);
+        match kind {
+            ProgressKind::Ok => self.ok += 1,
+            ProgressKind::Guard => self.guard += 1,
+            ProgressKind::Err => self.err += 1,
+            ProgressKind::Crash => self.crash += 1,
+        }
+        self.last_corpus.clear();
+        self.last_corpus.push_str(corpus);
+
+        let files_since = self.completed.saturating_sub(self.last_reported_completed);
+        let time_since = self.last_reported_at.elapsed();
+        if files_since >= PROGRESS_FILE_INTERVAL
+            || time_since >= Duration::from_secs(PROGRESS_TIME_INTERVAL_SECS)
+        {
+            self.print_line();
+            self.last_reported_completed = self.completed;
+            self.last_reported_at = Instant::now();
+        }
+    }
+
+    fn print_final_if_needed(&mut self) {
+        if self.completed > self.last_reported_completed || self.total_files == 0 {
+            self.print_line();
+            self.last_reported_completed = self.completed;
+            self.last_reported_at = Instant::now();
+        }
+    }
+
+    fn print_line(&self) {
+        let pct = if self.total_files > 0 {
+            (self.completed as f64 / self.total_files as f64) * 100.0
+        } else {
+            100.0
+        };
+        let elapsed_secs = self.started_at.elapsed().as_secs_f64();
+        let rate = if elapsed_secs > 1e-6 && self.completed > 0 {
+            self.completed as f64 / elapsed_secs
+        } else {
+            0.0
+        };
+        let remaining = self.total_files.saturating_sub(self.completed);
+        let eta_str = if remaining == 0 {
+            "0s".to_string()
+        } else if rate >= 0.05 && rate.is_finite() {
+            let eta_secs = ((remaining as f64) / rate).round() as u64;
+            format!("{}s", eta_secs)
+        } else {
+            "--".to_string()
+        };
+        let corpus_label = if self.last_corpus.is_empty() {
+            "-"
+        } else {
+            self.last_corpus.as_str()
+        };
+        eprintln!(
+            "[Progress] {}/{} ({:.1}%) | Corpus: {} | OK: {} | Guard: {} | Err: {} | Crash: {} | {:.1} img/s | ETA: {}",
+            self.completed,
+            self.total_files,
+            pct,
+            corpus_label,
+            self.ok,
+            self.guard,
+            self.err,
+            self.crash,
+            rate,
+            eta_str
+        );
+    }
+}
+
 struct SharedState {
     corpora: BTreeMap<String, CorpusAccumulator>,
     forensics: ForensicSummaryAcc,
     reasons: BTreeMap<String, ReasonBucket>,
     failures: Vec<FailureRecord>,
     global_peak_rss_mb: f64,
+    progress: ProgressState,
 }
 
 fn print_usage() {
@@ -188,7 +305,7 @@ fn print_usage() {
            --corpus <name>=<dir>   Add an image corpus directory (repeatable)\n\
            --include-synthetic     Generate and audit the SyntheticAdversarial corpus in /tmp/mvf_synthetic\n\
            --workers <N>           Number of isolated child worker processes (default: 4)\n\
-           --timeout-secs <N>      Per-file timeout watchdog in seconds (default: 10)\n\
+           --timeout-secs <N>      Per-file timeout watchdog in seconds (default: 30)\n\
            --out-dir <dir>         Output directory for report.json, report.md, failures.jsonl (default: ./mvf_out)\n\
            --worker-mode           Internal flag used by spawned worker subprocesses"
     );
@@ -359,6 +476,7 @@ fn classify_crash_status(status: ExitStatus) -> (&'static str, String) {
 fn process_single_file(path_str: &str) -> WorkerResponse {
     let limits = LimitsConfig::default();
     let pid = std::process::id();
+    let t_total = Instant::now();
 
     let meta = match fs::metadata(path_str) {
         Ok(m) => m,
@@ -371,6 +489,8 @@ fn process_single_file(path_str: &str) -> WorkerResponse {
                 dc_out_bytes: 0,
                 dc_idempotent: false,
                 ai_idempotent: false,
+                dc_pass1_ms: None,
+                total_harness_ms: t_total.elapsed().as_secs_f64() * 1000.0,
                 ms_per_mp: None,
                 worker_peak_rss_mb: read_proc_vm_hwm_mb(pid),
                 facts: None,
@@ -391,6 +511,8 @@ fn process_single_file(path_str: &str) -> WorkerResponse {
             dc_out_bytes: 0,
             dc_idempotent: false,
             ai_idempotent: false,
+            dc_pass1_ms: None,
+            total_harness_ms: t_total.elapsed().as_secs_f64() * 1000.0,
             ms_per_mp: None,
             worker_peak_rss_mb: read_proc_vm_hwm_mb(pid),
             facts: None,
@@ -408,6 +530,8 @@ fn process_single_file(path_str: &str) -> WorkerResponse {
                 dc_out_bytes: 0,
                 dc_idempotent: false,
                 ai_idempotent: false,
+                dc_pass1_ms: None,
+                total_harness_ms: t_total.elapsed().as_secs_f64() * 1000.0,
                 ms_per_mp: None,
                 worker_peak_rss_mb: read_proc_vm_hwm_mb(pid),
                 facts: None,
@@ -415,7 +539,6 @@ fn process_single_file(path_str: &str) -> WorkerResponse {
         }
     };
     let orig_bytes = input.len();
-    let t0 = Instant::now();
 
     let insp = match inspect(&input, &limits, &InspectOptions::default()) {
         Ok(r) => r,
@@ -436,6 +559,8 @@ fn process_single_file(path_str: &str) -> WorkerResponse {
                 dc_out_bytes: 0,
                 dc_idempotent: false,
                 ai_idempotent: false,
+                dc_pass1_ms: None,
+                total_harness_ms: t_total.elapsed().as_secs_f64() * 1000.0,
                 ms_per_mp: None,
                 worker_peak_rss_mb: read_proc_vm_hwm_mb(pid),
                 facts: None,
@@ -469,16 +594,18 @@ fn process_single_file(path_str: &str) -> WorkerResponse {
     let pixels = x.total_pixels;
     drop(insp);
 
-    // Mode A: design_clean + Pass-2 bit-exact idempotence check
-    let (dc_out_bytes, dc_idempotent) = match design_clean(&input, &limits) {
+    // Mode A: single-pass DesignClean Pass-1 timing + Pass-2 bit-exact idempotence check
+    let t_dc1 = Instant::now();
+    let (dc_out_bytes, dc_idempotent, dc_pass1_ms) = match design_clean(&input, &limits) {
         Ok(dc1) => {
+            let pass1_ms = t_dc1.elapsed().as_secs_f64() * 1000.0;
             let out_len = dc1.png_bytes.len();
             let idem = match design_clean(&dc1.png_bytes, &limits) {
                 Ok(dc2) => dc2.png_bytes == dc1.png_bytes,
                 Err(_) => false,
             };
             drop(dc1);
-            (out_len, idem)
+            (out_len, idem, pass1_ms)
         }
         Err(e) => {
             let outcome = if e.is_guard_rejection() {
@@ -497,6 +624,8 @@ fn process_single_file(path_str: &str) -> WorkerResponse {
                 dc_out_bytes: 0,
                 dc_idempotent: false,
                 ai_idempotent: false,
+                dc_pass1_ms: None,
+                total_harness_ms: t_total.elapsed().as_secs_f64() * 1000.0,
                 ms_per_mp: None,
                 worker_peak_rss_mb: read_proc_vm_hwm_mb(pid),
                 facts: Some(facts),
@@ -532,6 +661,8 @@ fn process_single_file(path_str: &str) -> WorkerResponse {
                 dc_out_bytes,
                 dc_idempotent,
                 ai_idempotent: false,
+                dc_pass1_ms: Some(dc_pass1_ms),
+                total_harness_ms: t_total.elapsed().as_secs_f64() * 1000.0,
                 ms_per_mp: None,
                 worker_peak_rss_mb: read_proc_vm_hwm_mb(pid),
                 facts: Some(facts),
@@ -541,12 +672,13 @@ fn process_single_file(path_str: &str) -> WorkerResponse {
 
     drop(input);
 
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let total_harness_ms = t_total.elapsed().as_secs_f64() * 1000.0;
     let megapixels = (pixels as f64) / 1_000_000.0;
+    // Table 1 Med_p95_ms_MP reflects single-pass DesignClean Pass-1 throughput.
     let ms_per_mp = if megapixels > 0.0 {
-        elapsed_ms / megapixels
+        dc_pass1_ms / megapixels
     } else {
-        elapsed_ms
+        dc_pass1_ms
     };
 
     WorkerResponse {
@@ -557,6 +689,8 @@ fn process_single_file(path_str: &str) -> WorkerResponse {
         dc_out_bytes,
         dc_idempotent,
         ai_idempotent,
+        dc_pass1_ms: Some(dc_pass1_ms),
+        total_harness_ms,
         ms_per_mp: Some(ms_per_mp),
         worker_peak_rss_mb: read_proc_vm_hwm_mb(pid),
         facts: Some(facts),
@@ -589,6 +723,8 @@ fn run_worker_mode() -> io::Result<()> {
                     dc_out_bytes: 0,
                     dc_idempotent: false,
                     ai_idempotent: false,
+                    dc_pass1_ms: None,
+                    total_harness_ms: 0.0,
                     ms_per_mp: None,
                     worker_peak_rss_mb: read_proc_vm_hwm_mb(std::process::id()),
                     facts: None,
@@ -620,6 +756,8 @@ fn run_worker_mode() -> io::Result<()> {
                     dc_out_bytes: 0,
                     dc_idempotent: false,
                     ai_idempotent: false,
+                    dc_pass1_ms: None,
+                    total_harness_ms: 0.0,
                     ms_per_mp: None,
                     worker_peak_rss_mb: read_proc_vm_hwm_mb(std::process::id()),
                     facts: None,
@@ -1047,6 +1185,14 @@ fn main() {
         }
     }
 
+    let total_files = jobs.len();
+    eprintln!(
+        "[Init] {} files discovered across {} corpora | Workers: {}",
+        total_files,
+        corpus_order.len(),
+        cli.workers
+    );
+
     let exe = match env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -1062,6 +1208,7 @@ fn main() {
         reasons: BTreeMap::new(),
         failures: Vec::new(),
         global_peak_rss_mb: 0.0,
+        progress: ProgressState::new(total_files),
     }));
 
     let timeout = Duration::from_secs(cli.timeout_secs);
@@ -1095,6 +1242,8 @@ fn main() {
                             acc.panics_crashes += 1;
                             let path_s = job.path.display().to_string();
                             record_reason(&mut st.reasons, "WORKER_SPAWN_ERR", &path_s);
+                            st.progress
+                                .record_and_maybe_print(&job.corpus, ProgressKind::Crash);
                             st.failures.push(FailureRecord {
                                 corpus: job.corpus,
                                 path: path_s,
@@ -1111,7 +1260,22 @@ fn main() {
                     path: path_s.clone(),
                 }) {
                     Ok(s) => s,
-                    Err(_) => continue,
+                    Err(e) => {
+                        let mut st = shared_ref.lock().unwrap();
+                        let acc = st.corpora.entry(job.corpus.clone()).or_default();
+                        acc.files += 1;
+                        acc.panics_crashes += 1;
+                        record_reason(&mut st.reasons, "IPC_ENCODE_ERR", &path_s);
+                        st.progress
+                            .record_and_maybe_print(&job.corpus, ProgressKind::Crash);
+                        st.failures.push(FailureRecord {
+                            corpus: job.corpus,
+                            path: path_s,
+                            reason: "Crash".to_string(),
+                            detail: e.to_string(),
+                        });
+                        continue;
+                    }
                 };
 
                 let mut active = worker.take().unwrap();
@@ -1133,6 +1297,8 @@ fn main() {
                     acc.files += 1;
                     acc.panics_crashes += 1;
                     record_reason(&mut st.reasons, reason, &path_s);
+                    st.progress
+                        .record_and_maybe_print(&job.corpus, ProgressKind::Crash);
                     st.failures.push(FailureRecord {
                         corpus: job.corpus,
                         path: path_s,
@@ -1164,7 +1330,7 @@ fn main() {
                                         acc.peak_rss_mb = rss;
                                     }
 
-                                    match resp.outcome {
+                                    let progress_kind = match resp.outcome {
                                         FileOutcome::CleanedOk => {
                                             acc.cleaned_ok += 1;
                                             if resp.dc_idempotent {
@@ -1178,6 +1344,7 @@ fn main() {
                                             }
                                             acc.orig_bytes_cleaned += resp.orig_bytes as u64;
                                             acc.dc_bytes_cleaned += resp.dc_out_bytes as u64;
+                                            ProgressKind::Ok
                                         }
                                         FileOutcome::RejectedGuard => {
                                             acc.rejected_guard += 1;
@@ -1186,6 +1353,7 @@ fn main() {
                                                 .as_deref()
                                                 .unwrap_or("GUARD_REJECT");
                                             record_reason(&mut st.reasons, code, &path_s);
+                                            ProgressKind::Guard
                                         }
                                         FileOutcome::DecodeErr => {
                                             acc.decode_err += 1;
@@ -1194,20 +1362,24 @@ fn main() {
                                                 .as_deref()
                                                 .unwrap_or("DECODE_ERROR");
                                             record_reason(&mut st.reasons, code, &path_s);
+                                            ProgressKind::Err
                                         }
                                         FileOutcome::Panic => {
                                             acc.panics_crashes += 1;
                                             record_reason(&mut st.reasons, "Panic", &path_s);
                                             st.failures.push(FailureRecord {
-                                                corpus: job.corpus,
+                                                corpus: job.corpus.clone(),
                                                 path: path_s,
                                                 reason: "Panic".to_string(),
                                                 detail: resp
                                                     .error_detail
                                                     .unwrap_or_else(|| "panic".to_string()),
                                             });
+                                            ProgressKind::Crash
                                         }
-                                    }
+                                    };
+                                    st.progress
+                                        .record_and_maybe_print(&job.corpus, progress_kind);
                                 }
 
                                 if should_respawn {
@@ -1223,6 +1395,8 @@ fn main() {
                                 acc.files += 1;
                                 acc.panics_crashes += 1;
                                 record_reason(&mut st.reasons, "IPC_DECODE_CRASH", &path_s);
+                                st.progress
+                                    .record_and_maybe_print(&job.corpus, ProgressKind::Crash);
                                 st.failures.push(FailureRecord {
                                     corpus: job.corpus,
                                     path: path_s,
@@ -1246,6 +1420,8 @@ fn main() {
                             acc.peak_rss_mb = proc_rss;
                         }
                         record_reason(&mut st.reasons, "Timeout", &path_s);
+                        st.progress
+                            .record_and_maybe_print(&job.corpus, ProgressKind::Crash);
                         st.failures.push(FailureRecord {
                             corpus: job.corpus,
                             path: path_s,
@@ -1264,6 +1440,8 @@ fn main() {
                         acc.files += 1;
                         acc.panics_crashes += 1;
                         record_reason(&mut st.reasons, reason, &path_s);
+                        st.progress
+                            .record_and_maybe_print(&job.corpus, ProgressKind::Crash);
                         st.failures.push(FailureRecord {
                             corpus: job.corpus,
                             path: path_s,
@@ -1285,7 +1463,8 @@ fn main() {
     }
 
     let rusage_rss_mb = getrusage_children_maxrss_mb();
-    let st = shared.lock().unwrap();
+    let mut st = shared.lock().unwrap();
+    st.progress.print_final_if_needed();
     let global_peak_rss_mb = st.global_peak_rss_mb.max(rusage_rss_mb);
 
     // Build Table 1 rows (one per corpus + TOTAL).

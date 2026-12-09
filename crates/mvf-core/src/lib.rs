@@ -76,8 +76,14 @@ pub fn design_clean(input: &[u8], limits: &LimitsConfig) -> Result<CleanOutput, 
         transform::design_clean_scrub_and_bleed(&oriented_rgba, width, height);
 
     let preserved_phys = s0.forensics.valid_phys;
-    let png_bytes =
-        encode::encode_canonical_png(&pixel_bytes, width, height, has_alpha, preserved_phys)?;
+    let png_bytes = encode::encode_canonical_png_with_profile(
+        &pixel_bytes,
+        width,
+        height,
+        has_alpha,
+        preserved_phys,
+        encode::EncodeProfile::Balanced,
+    )?;
 
     Ok(CleanOutput {
         png_bytes,
@@ -121,7 +127,14 @@ pub fn ai_safe_export(
         transform::ai_safe_flatten_and_downscale(&oriented_rgba, width, height, opts);
 
     // Mode B ALWAYS emits Color Type 2 RGB and ALWAYS strips pHYs.
-    let png_bytes = encode::encode_canonical_png(&rgb_bytes, out_w, out_h, false, None)?;
+    let png_bytes = encode::encode_canonical_png_with_profile(
+        &rgb_bytes,
+        out_w,
+        out_h,
+        false,
+        None,
+        encode::EncodeProfile::Fast,
+    )?;
 
     Ok(CleanOutput {
         png_bytes,

@@ -7,8 +7,19 @@ use crate::types::{MvfError, PhysInfo};
 /// Fixed canonical IDAT chunk payload size (64 KiB).
 const IDAT_CHUNK_SIZE: usize = 65_536;
 
-/// Deterministic zlib compression level (pure-Rust single-threaded `miniz_oxide`).
-const ZLIB_LEVEL: u8 = 6;
+/// Fast deterministic zlib compression level for `DesignClean` (`miniz_oxide` level 1 / BestSpeed).
+const ZLIB_LEVEL_BALANCED: u8 = 1;
+
+/// Deterministic PNG encoding profile separating balanced creator export from speed-first VLM export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncodeProfile {
+    /// `DesignClean`: fast 2-filter `Sub` (1) vs `Up` (2) selection (deterministic tie-break: `Sub`)
+    /// paired with `miniz_oxide::deflate::compress_to_vec_zlib(&filtered, 1)`.
+    Balanced,
+    /// `AiSafeExport`: single-pass direct-write `Sub` (1) filter with zero scratch copies
+    /// paired with `fdeflate::compress_to_vec(&filtered)`.
+    Fast,
+}
 
 /// Writes a single PNG chunk `[length: u32 BE][type: 4B][payload][crc32: u32 BE]`.
 pub fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], payload: &[u8]) -> Result<(), MvfError> {
@@ -25,31 +36,9 @@ pub fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], payload: &[u8]) 
     Ok(())
 }
 
-#[inline]
-fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
-    let a = a as i32;
-    let b = b as i32;
-    let c = c as i32;
-    let p = a + b - c;
-    let pa = (p - a).abs();
-    let pb = (p - b).abs();
-    let pc = (p - c).abs();
-    if pa <= pb && pa <= pc {
-        a as u8
-    } else if pb <= pc {
-        b as u8
-    } else {
-        c as u8
-    }
-}
-
 /// Encodes 8-bit RGB (`has_alpha == false`, Color Type 2) or 8-bit RGBA (`has_alpha == true`,
-/// Color Type 6) into a deterministic canonical PNG:
+/// Color Type 6) into a deterministic canonical PNG using the default `EncodeProfile::Balanced`:
 /// `IHDR -> (optional valid pHYs) -> fixed 64 KiB IDAT chunks -> IEND`.
-///
-/// Uses pure integer scanline filter selection (fixed tie-break order: None, Sub, Up, Average,
-/// Paeth) and single-threaded `miniz_oxide::deflate::compress_to_vec_zlib(&filtered, 6)` so Linux
-/// x86_64 and `wasm32-unknown-unknown` produce bit-exact identical bytes.
 pub fn encode_canonical_png(
     pixels: &[u8],
     width: u32,
@@ -57,6 +46,29 @@ pub fn encode_canonical_png(
     has_alpha: bool,
     phys: Option<PhysInfo>,
 ) -> Result<Vec<u8>, MvfError> {
+    encode_canonical_png_with_profile(pixels, width, height, has_alpha, phys, EncodeProfile::Balanced)
+}
+
+/// Encodes 8-bit RGB (`has_alpha == false`, Color Type 2) or 8-bit RGBA (`has_alpha == true`,
+/// Color Type 6) into a deterministic canonical PNG with the requested [`EncodeProfile`]:
+/// `IHDR -> (optional valid pHYs) -> fixed 64 KiB IDAT chunks -> IEND`.
+///
+/// Guarantees zero per-row heap allocations, zero `unsafe` code, and bit-exact determinism across
+/// `x86_64` and `wasm32-unknown-unknown`.
+pub fn encode_canonical_png_with_profile(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    has_alpha: bool,
+    phys: Option<PhysInfo>,
+    profile: EncodeProfile,
+) -> Result<Vec<u8>, MvfError> {
+    if width == 0 || height == 0 {
+        return Err(MvfError::EncodeError(
+            "PNG width or height is zero".to_string(),
+        ));
+    }
+
     let bpp: usize = if has_alpha { 4 } else { 3 };
     let w = width as usize;
     let h = height as usize;
@@ -77,88 +89,99 @@ pub fn encode_canonical_png(
         )));
     }
 
-    let filtered_len = stride
+    let row_total = stride
         .checked_add(1)
-        .and_then(|r| r.checked_mul(h))
+        .ok_or_else(|| MvfError::EncodeError("filtered row size overflow".to_string()))?;
+    let filtered_len = row_total
+        .checked_mul(h)
         .ok_or_else(|| MvfError::EncodeError("filtered scanline buffer overflow".to_string()))?;
-    let mut filtered = Vec::with_capacity(filtered_len);
 
-    // Reusable buffers for all 5 PNG filter candidates (zero per-row allocations).
-    let mut cand_sub = vec![0u8; stride];
-    let mut cand_up = vec![0u8; stride];
-    let mut cand_avg = vec![0u8; stride];
-    let mut cand_paeth = vec![0u8; stride];
-    let zero_row = vec![0u8; stride];
-
-    for y in 0..h {
-        let cur = &pixels[y * stride..(y + 1) * stride];
-        let prev = if y == 0 {
-            &zero_row[..]
-        } else {
-            &pixels[(y - 1) * stride..y * stride]
-        };
-
-        let mut score_none: u64 = 0;
-        let mut score_sub: u64 = 0;
-        let mut score_up: u64 = 0;
-        let mut score_avg: u64 = 0;
-        let mut score_paeth: u64 = 0;
-
-        for i in 0..stride {
-            let x = cur[i];
-            let a = if i >= bpp { cur[i - bpp] } else { 0 };
-            let b = prev[i];
-            let c = if i >= bpp { prev[i - bpp] } else { 0 };
-
-            let f_none = x;
-            let f_sub = x.wrapping_sub(a);
-            let f_up = x.wrapping_sub(b);
-            let f_avg = x.wrapping_sub(((a as u16 + b as u16) >> 1) as u8);
-            let f_paeth = x.wrapping_sub(paeth_predictor(a, b, c));
-
-            cand_sub[i] = f_sub;
-            cand_up[i] = f_up;
-            cand_avg[i] = f_avg;
-            cand_paeth[i] = f_paeth;
-
-            score_none += (f_none as i8 as i32).unsigned_abs() as u64;
-            score_sub += (f_sub as i8 as i32).unsigned_abs() as u64;
-            score_up += (f_up as i8 as i32).unsigned_abs() as u64;
-            score_avg += (f_avg as i8 as i32).unsigned_abs() as u64;
-            score_paeth += (f_paeth as i8 as i32).unsigned_abs() as u64;
+    let compressed = match profile {
+        EncodeProfile::Fast => {
+            // Single pre-allocated buffer; direct-write PNG Filter Type 1 (Sub) with zero scratch copies.
+            let mut filtered = vec![0u8; filtered_len];
+            for y in 0..h {
+                let cur = &pixels[y * stride..(y + 1) * stride];
+                let dst = &mut filtered[y * row_total..(y + 1) * row_total];
+                dst[0] = 1; // PNG Filter Type 1: Sub
+                dst[1..1 + bpp].copy_from_slice(&cur[..bpp]);
+                let dst_tail = &mut dst[1 + bpp..];
+                let cur_tail = &cur[bpp..];
+                let cur_left = &cur[..stride - bpp];
+                for ((d, &x), &a) in dst_tail
+                    .iter_mut()
+                    .zip(cur_tail.iter())
+                    .zip(cur_left.iter())
+                {
+                    *d = x.wrapping_sub(a);
+                }
+            }
+            fdeflate::compress_to_vec(&filtered)
         }
+        EncodeProfile::Balanced => {
+            // Pre-allocated filtered buffer + 2 reused scratch rows for Sub (1) vs Up (2).
+            let mut filtered = Vec::with_capacity(filtered_len);
+            let mut cand_sub = vec![0u8; stride];
+            let mut cand_up = vec![0u8; stride];
+            let zero_row = vec![0u8; stride];
 
-        // Strict `<` comparisons enforce fixed tie-break order: None(0), Sub(1), Up(2), Avg(3), Paeth(4).
-        let mut best_filter: u8 = 0;
-        let mut best_score = score_none;
+            for y in 0..h {
+                let cur = &pixels[y * stride..(y + 1) * stride];
+                let prev = if y == 0 {
+                    &zero_row[..]
+                } else {
+                    &pixels[(y - 1) * stride..y * stride]
+                };
 
-        if score_sub < best_score {
-            best_score = score_sub;
-            best_filter = 1;
-        }
-        if score_up < best_score {
-            best_score = score_up;
-            best_filter = 2;
-        }
-        if score_avg < best_score {
-            best_score = score_avg;
-            best_filter = 3;
-        }
-        if score_paeth < best_score {
-            best_filter = 4;
-        }
+                let mut score_sub: u64 = 0;
+                let mut score_up: u64 = 0;
 
-        filtered.push(best_filter);
-        match best_filter {
-            0 => filtered.extend_from_slice(cur),
-            1 => filtered.extend_from_slice(&cand_sub),
-            2 => filtered.extend_from_slice(&cand_up),
-            3 => filtered.extend_from_slice(&cand_avg),
-            _ => filtered.extend_from_slice(&cand_paeth),
-        }
-    }
+                let (cur_head, cur_tail) = cur.split_at(bpp);
+                let (prev_head, prev_tail) = prev.split_at(bpp);
+                let (sub_head, sub_tail) = cand_sub.split_at_mut(bpp);
+                let (up_head, up_tail) = cand_up.split_at_mut(bpp);
 
-    let compressed = compress_to_vec_zlib(&filtered, ZLIB_LEVEL);
+                for (((&x, &b), ds), du) in cur_head
+                    .iter()
+                    .zip(prev_head.iter())
+                    .zip(sub_head.iter_mut())
+                    .zip(up_head.iter_mut())
+                {
+                    let f_up = x.wrapping_sub(b);
+                    *ds = x;
+                    *du = f_up;
+                    score_sub += (x as i8).unsigned_abs() as u64;
+                    score_up += (f_up as i8).unsigned_abs() as u64;
+                }
+
+                let cur_left = &cur[..stride - bpp];
+                for ((((&x, &a), &b), ds), du) in cur_tail
+                    .iter()
+                    .zip(cur_left.iter())
+                    .zip(prev_tail.iter())
+                    .zip(sub_tail.iter_mut())
+                    .zip(up_tail.iter_mut())
+                {
+                    let f_sub = x.wrapping_sub(a);
+                    let f_up = x.wrapping_sub(b);
+                    *ds = f_sub;
+                    *du = f_up;
+                    score_sub += (f_sub as i8).unsigned_abs() as u64;
+                    score_up += (f_up as i8).unsigned_abs() as u64;
+                }
+
+                // Deterministic tie-break: Sub (1) wins unless Up (2) has a strictly lower SAD score.
+                if score_up < score_sub {
+                    filtered.push(2);
+                    filtered.extend_from_slice(&cand_up);
+                } else {
+                    filtered.push(1);
+                    filtered.extend_from_slice(&cand_sub);
+                }
+            }
+            compress_to_vec_zlib(&filtered, ZLIB_LEVEL_BALANCED)
+        }
+    };
 
     let mut out = Vec::with_capacity(compressed.len() + 128);
     out.extend_from_slice(&PNG_SIGNATURE);

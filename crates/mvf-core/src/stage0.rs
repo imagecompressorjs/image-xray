@@ -530,11 +530,11 @@ fn scan_png(input: &[u8], limits: &LimitsConfig) -> Result<Stage0Result, MvfErro
                 }
             }
             b"eXIf" => {
-                has_exif = true;
                 // PNG eXIf starts directly at byte 0 with II/MM TIFF header (NO Exif\0\0 prefix).
                 let orient = exif::parse_tiff_orientation(payload)?;
-                if exif_orientation == 1 {
+                if !has_exif {
                     exif_orientation = orient;
+                    has_exif = true;
                 }
             }
             b"pHYs" => {
@@ -874,9 +874,9 @@ fn scan_jpeg(input: &[u8], limits: &LimitsConfig) -> Result<Stage0Result, MvfErr
                     });
                 }
                 if let Some(orient) = exif::parse_jpeg_app1_orientation(payload)? {
-                    has_exif = true;
-                    if exif_orientation == 1 {
+                    if !has_exif {
                         exif_orientation = orient;
+                        has_exif = true;
                     }
                 }
             }

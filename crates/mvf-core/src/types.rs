@@ -1,6 +1,9 @@
 use std::fmt;
 
-/// Locked Stage 0 & pipeline resource limits.
+/// Current three-phase report schema version.
+pub const SCHEMA_VERSION: &str = "1.2.0";
+
+/// Locked Stage 0 and pipeline resource limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LimitsConfig {
@@ -10,6 +13,12 @@ pub struct LimitsConfig {
     pub max_pixels: u64,
     /// Maximum width or height in pixels (default: 16,384).
     pub max_dim: u32,
+    /// Optional per-axis maximum width enforced in addition to `max_dim`.
+    pub max_width: Option<u32>,
+    /// Optional per-axis maximum height enforced in addition to `max_dim`.
+    pub max_height: Option<u32>,
+    /// Optional conservative peak memory ceiling enforced in Stage 0 before decode.
+    pub max_estimated_peak_bytes: Option<u64>,
     /// Default maximum aspect ratio `max(w, h) / min(w, h)` (default: 16).
     pub max_aspect_ratio: u32,
     /// Relaxed maximum aspect ratio when `min(w, h) >= long_screen_min_dim` (default: 20).
@@ -40,6 +49,9 @@ impl Default for LimitsConfig {
             max_file_bytes: 64 * 1024 * 1024,
             max_pixels: 16_000_000,
             max_dim: 16_384,
+            max_width: None,
+            max_height: None,
+            max_estimated_peak_bytes: None,
             max_aspect_ratio: 16,
             max_aspect_ratio_long_screen: 20,
             long_screen_min_dim: 256,
@@ -55,12 +67,22 @@ impl Default for LimitsConfig {
     }
 }
 
+/// Options for zero-decode Stage 0 `preflight()` inspection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PreflightOptions {
+    /// Optional caller-claimed MIME type (e.g. `"image/png"`, `"image/jpeg"`).
+    pub expected_mime: Option<String>,
+    /// Optional caller-supplied filename used to check extension vs. sniffed container magic.
+    pub filename: Option<String>,
+}
+
 /// Options controlling Module 2 X-Ray diagnostic inspection.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InspectOptions {
     /// When true, render Light Mode (#FFFFFF), Dark Mode (#000000), and Raw RGB (alpha stripped)
-    /// diagnostic 8-bit RGB buffers in `XRayReport::buffers`.
+    /// diagnostic 8-bit RGB buffers in `PixelInspectionReport::buffers`.
     pub include_xray_buffers: bool,
 }
 
@@ -86,12 +108,136 @@ impl Default for AiSafeOptions {
     }
 }
 
+/// Sanitization mode for raw pixel export (`clean_raw_pixels`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum CleanMode {
+    DesignClean,
+    AiSafeExport,
+}
+
+impl CleanMode {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CleanMode::DesignClean => "design_clean",
+            CleanMode::AiSafeExport => "ai_safe_export",
+        }
+    }
+}
+
+/// Options for self-describing raw pixel sanitization (`clean_raw_pixels`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RawCleanOptions {
+    pub mode: CleanMode,
+    /// Optional maximum long edge; strict short-circuit no-op when `max(w, h) <= max_edge`.
+    pub max_long_edge: Option<u32>,
+    /// Solid 8-bit sRGB background color used when `mode == CleanMode::AiSafeExport`.
+    pub background_rgb: [u8; 3],
+}
+
+impl Default for RawCleanOptions {
+    fn default() -> Self {
+        Self {
+            mode: CleanMode::DesignClean,
+            max_long_edge: None,
+            background_rgb: [255, 255, 255],
+        }
+    }
+}
+
+/// Self-describing sanitized raw pixel buffer returned by `clean_raw_pixels` without PNG encoding.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct RawCleanOutput {
+    pub pixels: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    /// 3 for RGB, 4 for RGBA.
+    pub channels: u8,
+    /// `"straight"` or `"opaque"`.
+    pub alpha_mode: &'static str,
+    /// Always `"sRGB"`.
+    pub color_space: &'static str,
+    pub exif_applied: bool,
+    pub report: InspectReport,
+}
+
 /// Supported image container formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
 pub enum ImageFormat {
     Png,
     Jpeg,
+}
+
+impl ImageFormat {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ImageFormat::Png => "png",
+            ImageFormat::Jpeg => "jpeg",
+        }
+    }
+}
+
+/// Severity level for structured `Finding` records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+pub enum FindingSeverity {
+    Reject,
+    Warn,
+    Info,
+}
+
+/// Machine-readable diagnostic finding emitted by Stage 0, Stage 1, or Stage 2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Finding {
+    pub code: String,
+    pub severity: FindingSeverity,
+    pub message: String,
+}
+
+/// Checked resource and peak-memory estimate derived strictly from Stage 0 headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ResourceEstimate {
+    pub pixel_count: u64,
+    pub decoded_rgb_bytes: u64,
+    pub decoded_rgba_bytes: u64,
+    pub estimated_peak_bytes: u64,
+}
+
+/// Header-level metadata and privacy category flags (zero pixel decode, zero raw metadata values).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MetadataCategories {
+    pub exif: bool,
+    pub gps: bool,
+    pub icc_profile: bool,
+    pub text_chunks: bool,
+    pub xmp_or_iptc: bool,
+    pub embedded_thumbnail: bool,
+    pub apng: bool,
+    pub mpf: bool,
+    pub trailing_bytes: bool,
+}
+
+impl MetadataCategories {
+    #[inline]
+    pub const fn has_privacy_metadata(&self) -> bool {
+        self.exif
+            || self.gps
+            || self.text_chunks
+            || self.xmp_or_iptc
+            || self.embedded_thumbnail
+    }
 }
 
 /// Validated PNG `pHYs` physical pixel dimensions (meters unit only).
@@ -161,9 +307,9 @@ pub enum ColorAuthority {
 pub enum ColorConflict {
     /// `iCCP` and `sRGB` chunks coexist in the same PNG.
     IccpWithSrgb,
-    /// `sRGB` chunk coexists with `gAMA` outside canonical `45455 ± 10`.
+    /// `sRGB` chunk coexists with `gAMA` outside canonical `45455 +/- 10`.
     SrgbWithNonCanonicalGama { gama: u32 },
-    /// `sRGB` chunk coexists with `cHRM` outside canonical sRGB `± 10`.
+    /// `sRGB` chunk coexists with `cHRM` outside canonical sRGB `+/- 10`.
     SrgbWithNonCanonicalChrm,
     /// `cICP` coexists with a disagreeing `iCCP` profile.
     CicpDisagreesWithIccp,
@@ -185,46 +331,58 @@ pub struct TextChunkSummary {
     pub itxt_bytes: usize,
 }
 
-/// Objective Stage 0 container forensics report.
+impl TextChunkSummary {
+    #[inline]
+    pub const fn has_any(&self) -> bool {
+        self.text_chunks > 0 || self.ztxt_chunks > 0 || self.itxt_chunks > 0
+    }
+}
+
+/// Phase 1 (Stage 0) zero-decode container structural report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct ForensicReport {
+pub struct StructuralReport {
     pub format: ImageFormat,
+    /// Upright oriented width (after applying EXIF orientation).
+    pub width: u32,
+    /// Upright oriented height (after applying EXIF orientation).
+    pub height: u32,
+    /// Stored container width prior to EXIF orientation.
     pub raw_width: u32,
+    /// Stored container height prior to EXIF orientation.
     pub raw_height: u32,
-    pub oriented_width: u32,
-    pub oriented_height: u32,
     pub file_bytes: usize,
     pub clean_container_bytes: usize,
     pub trailing_bytes: usize,
+    pub bit_depth: Option<u8>,
+    pub color_type: Option<u8>,
     pub chunk_count: usize,
     pub ancillary_chunk_count: usize,
     pub idat_chunk_count: usize,
     pub total_idat_bytes: usize,
     pub jpeg_sos_count: usize,
-    pub is_apng: bool,
-    pub has_plte: bool,
-    pub has_trns: bool,
-    pub is_indexed_plte_trns: bool,
-    pub has_jpeg_mpf: bool,
-    pub has_exif: bool,
     pub exif_orientation: u8,
+    pub has_apng: bool,
+    pub has_mpf: bool,
+    pub has_plte: bool,
+    pub has_plte_trns: bool,
+    pub has_trns: bool,
     pub cicp: Option<CicpInfo>,
     pub icc_cicp: Option<CicpInfo>,
-    pub has_icc_profile: bool,
+    pub has_iccp: bool,
     pub icc_profile_bytes: usize,
-    pub icc_is_non_srgb: bool,
-    pub has_srgb_chunk: bool,
+    pub has_srgb: bool,
     pub srgb_rendering_intent: Option<u8>,
     pub gama: Option<u32>,
     pub chrm: Option<ChrmInfo>,
-    pub valid_phys: Option<PhysInfo>,
-    pub text_summary: TextChunkSummary,
+    pub has_non_srgb_icc: bool,
+    pub has_hdr_cicp: bool,
     pub color_authority: ColorAuthority,
     pub color_conflicts: Vec<ColorConflict>,
-    pub has_hdr_cicp: bool,
-    pub png_color_type: Option<u8>,
-    pub png_bit_depth: Option<u8>,
+    pub phys: Option<PhysInfo>,
+    pub text_summary: TextChunkSummary,
+    pub metadata: MetadataCategories,
+    pub resources: ResourceEstimate,
 }
 
 /// Optional diagnostic RGB views produced by Module 2 X-Ray.
@@ -241,31 +399,47 @@ pub struct XRayBuffers {
     pub raw_rgb_alpha_stripped: Vec<u8>,
 }
 
-/// Module 2 objective pixel X-Ray diagnostics.
+/// Phase 2 (Stage 1) pixel-level alpha and hidden-RGB diagnostics.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct XRayReport {
-    pub width: u32,
-    pub height: u32,
-    pub total_pixels: u64,
+pub struct PixelInspectionReport {
     pub zero_alpha_pixel_count: u64,
     pub zero_alpha_non_uniform_rgb_count: u64,
     pub zero_alpha_non_uniform_rgb_pct: f64,
     pub semi_transparent_pixel_count: u64,
-    pub has_semi_transparent_pixels: bool,
+    pub has_semi_transparent: bool,
+    pub all_alpha_opaque: bool,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub buffers: Option<XRayBuffers>,
 }
 
-/// Combined Stage 0 + Module 2 inspection report.
+/// Phase 3 (Stage 2) completed sanitization actions summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SanitizationReport {
+    pub mode: String,
+    pub exif_applied: bool,
+    pub color_normalized_to_srgb: bool,
+    pub downscaled: bool,
+    pub removed_categories: Vec<String>,
+}
+
+/// Versioned three-phase inspection and sanitization report (`schema_version = "1.2.0"`).
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InspectReport {
-    pub forensics: ForensicReport,
-    pub xray: XRayReport,
+    pub schema_version: String,
+    pub structural: StructuralReport,
+    pub pixel_inspection: Option<PixelInspectionReport>,
+    pub sanitization: Option<SanitizationReport>,
+    pub findings: Vec<Finding>,
 }
 
+/// Alias for the versioned v1.2.0 three-phase report.
+pub type MvfReport = InspectReport;
+
 /// Deterministic canonical PNG output from Mode A (`design_clean`) or Mode B (`ai_safe_export`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CleanOutput {
     pub png_bytes: Vec<u8>,
@@ -273,7 +447,7 @@ pub struct CleanOutput {
     pub height: u32,
     pub has_alpha: bool,
     pub preserved_phys: Option<PhysInfo>,
-    pub forensics: ForensicReport,
+    pub report: InspectReport,
 }
 
 /// Typed error enumeration distinguishing Stage 0 / policy guard rejections from decode errors.
@@ -281,9 +455,10 @@ pub struct CleanOutput {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MvfError {
     FileTooLarge { size: usize, limit: usize },
-    UnsupportedFormat,
+    UnsupportedFormat { detected: String },
     DimensionsExceeded { width: u32, height: u32, limit: u32 },
     PixelsExceeded { pixels: u64, limit: u64 },
+    EstimatedMemoryExceeded { estimated: u64, limit: u64 },
     AspectRatioExceeded { width: u32, height: u32, max_ratio: u32 },
     ChunkLimitExceeded { count: usize, limit: usize },
     AncillaryChunkLimitExceeded { count: usize, limit: usize },
@@ -304,13 +479,14 @@ pub enum MvfError {
 }
 
 impl MvfError {
-    /// Stable machine-readable reason code for Table 3 reporting.
-    pub fn reason_code(&self) -> &'static str {
+    /// Stable documented machine-readable code shared across API errors and findings.
+    pub fn code(&self) -> &'static str {
         match self {
             MvfError::FileTooLarge { .. } => "FILE_TOO_LARGE",
-            MvfError::UnsupportedFormat => "UNSUPPORTED_FORMAT",
+            MvfError::UnsupportedFormat { .. } => "UNSUPPORTED_FORMAT",
             MvfError::DimensionsExceeded { .. } => "DIM_EXCEEDED",
             MvfError::PixelsExceeded { .. } => "PIXELS_EXCEEDED",
+            MvfError::EstimatedMemoryExceeded { .. } => "ESTIMATED_MEMORY_EXCEEDED",
             MvfError::AspectRatioExceeded { .. } => "ASPECT_RATIO_EXCEEDED",
             MvfError::ChunkLimitExceeded { .. } => "CHUNK_LIMIT_EXCEEDED",
             MvfError::AncillaryChunkLimitExceeded { .. } => "ANCILLARY_CHUNK_LIMIT",
@@ -323,12 +499,18 @@ impl MvfError {
             MvfError::UnsupportedCicp { .. } => "UNSUPPORTED_CICP",
             MvfError::UnsupportedColorSpace(_) => "UNSUPPORTED_COLORSPACE",
             MvfError::UnsupportedSof(_) => "UNSUPPORTED_JPEG_SOF",
-            MvfError::InvalidCrc { .. } => "INVALID_PNG_CRC",
+            MvfError::InvalidCrc { .. } => "PNG_CRC_FAIL",
             MvfError::CorruptContainer(_) => "CORRUPT_CONTAINER",
             MvfError::DecodeError(_) => "DECODE_ERROR",
             MvfError::ColorProfileError(_) => "COLOR_PROFILE_ERROR",
             MvfError::EncodeError(_) => "ENCODE_ERROR",
         }
+    }
+
+    /// Alias for [`MvfError::code`] retained for Table 3 stress-harness compatibility.
+    #[inline]
+    pub fn reason_code(&self) -> &'static str {
+        self.code()
     }
 
     /// Returns true if this error is an intentional Stage 0 / fail-closed policy guard rejection
@@ -337,9 +519,10 @@ impl MvfError {
         matches!(
             self,
             MvfError::FileTooLarge { .. }
-                | MvfError::UnsupportedFormat
+                | MvfError::UnsupportedFormat { .. }
                 | MvfError::DimensionsExceeded { .. }
                 | MvfError::PixelsExceeded { .. }
+                | MvfError::EstimatedMemoryExceeded { .. }
                 | MvfError::AspectRatioExceeded { .. }
                 | MvfError::ChunkLimitExceeded { .. }
                 | MvfError::AncillaryChunkLimitExceeded { .. }
@@ -362,15 +545,24 @@ impl fmt::Display for MvfError {
             MvfError::FileTooLarge { size, limit } => {
                 write!(f, "file size {} exceeds limit {}", size, limit)
             }
-            MvfError::UnsupportedFormat => write!(f, "unsupported image format"),
+            MvfError::UnsupportedFormat { detected } => write!(
+                f,
+                "Unsupported format detected: {} (only PNG and JPEG are supported)",
+                detected
+            ),
             MvfError::DimensionsExceeded {
                 width,
                 height,
                 limit,
-            } => write!(f, "dimensions {}x{} exceed max_dim {}", width, height, limit),
+            } => write!(f, "dimensions {}x{} exceed limit {}", width, height, limit),
             MvfError::PixelsExceeded { pixels, limit } => {
                 write!(f, "pixel count {} exceeds max_pixels {}", pixels, limit)
             }
+            MvfError::EstimatedMemoryExceeded { estimated, limit } => write!(
+                f,
+                "estimated peak memory {} bytes exceeds limit {} bytes",
+                estimated, limit
+            ),
             MvfError::AspectRatioExceeded {
                 width,
                 height,
@@ -404,7 +596,11 @@ impl fmt::Display for MvfError {
             ),
             MvfError::ExifCycle => write!(f, "EXIF/TIFF IFD offset cycle detected"),
             MvfError::UnsupportedHdrTransfer { transfer } => {
-                write!(f, "fail-closed on HDR transfer function (cICP transfer={})", transfer)
+                write!(
+                    f,
+                    "fail-closed on HDR transfer function (cICP transfer={})",
+                    transfer
+                )
             }
             MvfError::UnsupportedCicp { cicp } => write!(
                 f,

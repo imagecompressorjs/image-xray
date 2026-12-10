@@ -60,19 +60,19 @@ fn extract_packed_sample(row: &[u8], x: usize, bit_depth: u8) -> u8 {
     }
 }
 
-/// Decodes the clean container slice `&input[..stage0.forensics.clean_container_bytes]` into
+/// Decodes the clean container slice `&input[..stage0.structural.clean_container_bytes]` into
 /// non-premultiplied straight 8-bit RGBA, preserving RGB of `alpha == 0` pixels for X-Ray.
 pub fn decode_to_straight_rgba(
     input: &[u8],
     stage0: &Stage0Result,
     limits: &LimitsConfig,
 ) -> Result<DecodedImage, MvfError> {
-    let clean_end = stage0.forensics.clean_container_bytes;
+    let clean_end = stage0.structural.clean_container_bytes;
     let clean_slice = input
         .get(..clean_end)
         .ok_or_else(|| MvfError::CorruptContainer("clean container bounds invalid".to_string()))?;
 
-    match stage0.forensics.format {
+    match stage0.structural.format {
         ImageFormat::Png => decode_png(clean_slice, stage0, limits),
         ImageFormat::Jpeg => decode_jpeg(clean_slice, stage0, limits),
     }

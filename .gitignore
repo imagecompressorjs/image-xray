@@ -6,3 +6,20 @@ coverage/
 .env*
 !.env.example
 docs/pkg/
+/target
+
+# Local AI Studio / Next.js workspace template files
+/app/
+/hooks/
+/lib/
+/public/
+.env.example
+.eslintrc.json
+eslint.config.mjs
+metadata.json
+next-env.d.ts
+next.config.ts
+package.json
+package-lock.json
+postcss.config.mjs
+tsconfig.json

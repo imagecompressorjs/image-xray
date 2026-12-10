@@ -59,7 +59,11 @@
           <span id="metric-size" class="metric-value"></span>
         </div>
         <div class="metric">
-          <span class="metric-label">Clean Time</span>
+          <span class="metric-label">Preflight</span>
+          <span id="metric-preflight" class="metric-value"></span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Inspect / Clean</span>
           <span id="metric-time" class="metric-value"></span>
         </div>
         <div class="summary-actions">
@@ -74,6 +78,11 @@
         <p id="findings-clean" class="findings-clean" hidden>
           No hidden data or container anomalies found.
         </p>
+      </section>
+
+      <section id="removed-section" class="removed-section" aria-label="Removed categories" hidden>
+        <span class="removed-label">Removed on clean:</span>
+        <div id="removed-list" class="removed-list"></div>
       </section>
 
       <div id="reveal-bar" class="reveal-bar" hidden>
@@ -114,10 +123,14 @@
       </section>
 
       <details id="json-details" class="json-details">
-        <summary>Raw X-Ray JSON</summary>
+        <summary>Raw Report JSON (schema v1.2.0)</summary>
         <pre id="raw-json" class="raw-json"></pre>
       </details>
     </section>
+
+    <footer class="footer">
+      <a href="./bench.html">Benchmark</a>
+    </footer>
   </main>
 
   <script type="module" src="./app.js"></script>

@@ -1,4 +1,4 @@
-use crate::types::{AiSafeOptions, InspectOptions, XRayBuffers, XRayReport};
+use crate::types::{AiSafeOptions, InspectOptions, PixelInspectionReport, XRayBuffers};
 
 /// Bakes EXIF Orientation (`0x0112`, values `1..=8`) into upright pixel geometry.
 /// Orientation 1 returns the original buffer with zero allocation/copy.
@@ -60,10 +60,14 @@ pub const fn composite_channel(fg: u8, bg: u8, a: u8) -> u8 {
     ((fg_u * a_u + bg_u * (255 - a_u) + 127) / 255) as u8
 }
 
-/// Module 2 X-Ray: computes objective zero-alpha hidden RGB & semi-transparency metrics
+/// Stage 1 pixel inspection: computes objective zero-alpha hidden RGB and semi-transparency metrics
 /// and optionally renders Light Mode (#FFFFFF), Dark Mode (#000000), and Raw RGB diagnostic buffers.
-pub fn compute_xray(rgba: &[u8], width: u32, height: u32, opts: &InspectOptions) -> XRayReport {
-    let total_pixels = (width as u64) * (height as u64);
+pub fn compute_pixel_inspection(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    opts: &InspectOptions,
+) -> PixelInspectionReport {
     let mut zero_alpha_pixel_count: u64 = 0;
     let mut zero_alpha_non_uniform_rgb_count: u64 = 0;
     let mut semi_transparent_pixel_count: u64 = 0;
@@ -118,15 +122,13 @@ pub fn compute_xray(rgba: &[u8], width: u32, height: u32, opts: &InspectOptions)
         0.0
     };
 
-    XRayReport {
-        width,
-        height,
-        total_pixels,
+    PixelInspectionReport {
         zero_alpha_pixel_count,
         zero_alpha_non_uniform_rgb_count,
         zero_alpha_non_uniform_rgb_pct,
         semi_transparent_pixel_count,
-        has_semi_transparent_pixels: semi_transparent_pixel_count > 0,
+        has_semi_transparent: semi_transparent_pixel_count > 0,
+        all_alpha_opaque: zero_alpha_pixel_count == 0 && semi_transparent_pixel_count == 0,
         buffers,
     }
 }
@@ -138,7 +140,7 @@ pub fn compute_xray(rgba: &[u8], width: u32, height: u32, opts: &InspectOptions)
 ///   8-connected neighbors into `buf1` / `mask_1`.
 /// - Step B Pass 2 (Chebyshev distance 2, Ping-Pong Separate Buffer): Read strictly from finished
 ///   `buf1` and `mask_1`, write into separate `buf2` using rounded unweighted integer mean of
-///   8-connected Pass-1 neighbors. Guarantees exact horizontal & vertical flip symmetry.
+///   8-connected Pass-1 neighbors. Guarantees exact horizontal and vertical flip symmetry.
 /// - Pixels at Chebyshev distance >= 3 remain `(0, 0, 0, 0)`.
 ///
 /// Returns `(pixel_bytes, has_alpha)` where `has_alpha == false` yields tightly packed 3-byte RGB
@@ -328,8 +330,17 @@ pub fn ai_safe_flatten_and_downscale(
     (downscaled, dst_w, dst_h)
 }
 
+/// Computes proportional target dimensions fitting within `max_long_edge` (min 1 px per axis).
+/// Returns `(src_w, src_h)` unchanged when `max_long_edge == 0` or `max(src_w, src_h) <= max_long_edge`.
+pub fn compute_long_edge_dimensions(src_w: u32, src_h: u32, max_long_edge: u32) -> (u32, u32) {
+    if max_long_edge == 0 || src_w.max(src_h) <= max_long_edge {
+        return (src_w, src_h);
+    }
+    compute_fit_dimensions(src_w, src_h, max_long_edge, max_long_edge)
+}
+
 /// Computes aspect-preserving target dimensions fitting inside `(max_w, max_h)` in integer math.
-fn compute_fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+pub fn compute_fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     let sw = src_w as u64;
     let sh = src_h as u64;
     let mw = max_w as u64;
@@ -346,9 +357,88 @@ fn compute_fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u3
     }
 }
 
+/// Exact alpha-weighted geometric box/area averaging for straight 8-bit RGBA in pure integer
+/// arithmetic (`u128` accumulation). Transparent (`alpha == 0`) pixels contribute zero color
+/// weight, preventing dark or hidden-RGB fringes during resize.
+/// Bit-exact identical across x86_64 and wasm32-unknown-unknown.
+pub fn downscale_rgba_alpha_weighted_exact_box(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    let sw = src_w as u64;
+    let sh = src_h as u64;
+    let dw = dst_w as u64;
+    let dh = dst_h as u64;
+
+    let total_area: u128 = (sw as u128) * (sh as u128);
+    let half_area: u128 = total_area / 2;
+
+    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+
+    for dy in 0..dh {
+        let y0 = dy * sh;
+        let y1 = (dy + 1) * sh;
+        let sy_first = y0 / dh;
+        let sy_last = (y1 - 1) / dh;
+
+        for dx in 0..dw {
+            let x0 = dx * sw;
+            let x1 = (dx + 1) * sw;
+            let sx_first = x0 / dw;
+            let sx_last = (x1 - 1) / dw;
+
+            let mut sum_ra: u128 = 0;
+            let mut sum_ga: u128 = 0;
+            let mut sum_ba: u128 = 0;
+            let mut sum_a: u128 = 0;
+
+            for sy in sy_first..=sy_last {
+                let sy0 = sy * dh;
+                let sy1 = (sy + 1) * dh;
+                let wy = (y1.min(sy1) - y0.max(sy0)) as u128;
+                let row_base = (sy as usize) * (src_w as usize);
+
+                for sx in sx_first..=sx_last {
+                    let sx0 = sx * dw;
+                    let sx1 = (sx + 1) * dw;
+                    let wx = (x1.min(sx1) - x0.max(sx0)) as u128;
+                    let weight = wy * wx;
+
+                    let s_off = (row_base + sx as usize) * 4;
+                    let a = src[s_off + 3] as u128;
+                    if a > 0 {
+                        let aw = a * weight;
+                        sum_ra += (src[s_off] as u128) * aw;
+                        sum_ga += (src[s_off + 1] as u128) * aw;
+                        sum_ba += (src[s_off + 2] as u128) * aw;
+                        sum_a += aw;
+                    }
+                }
+            }
+
+            let d_off = ((dy as usize) * (dst_w as usize) + (dx as usize)) * 4;
+            let out_a = ((sum_a + half_area) / total_area).min(255) as u8;
+            if out_a == 0 || sum_a == 0 {
+                // Remains [0, 0, 0, 0] for Step B 2-px edge bleed at final resolution.
+                continue;
+            }
+            let half_aw = sum_a / 2;
+            out[d_off] = ((sum_ra + half_aw) / sum_a).min(255) as u8;
+            out[d_off + 1] = ((sum_ga + half_aw) / sum_a).min(255) as u8;
+            out[d_off + 2] = ((sum_ba + half_aw) / sum_a).min(255) as u8;
+            out[d_off + 3] = out_a;
+        }
+    }
+
+    out
+}
+
 /// Exact geometric box/area averaging in pure integer arithmetic (`u128` accumulation).
 /// Bit-exact identical across x86_64 and wasm32-unknown-unknown.
-fn downscale_rgb_exact_box(
+pub fn downscale_rgb_exact_box(
     src: &[u8],
     src_w: u32,
     src_h: u32,

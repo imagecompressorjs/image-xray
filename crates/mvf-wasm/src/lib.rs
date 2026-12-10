@@ -6,73 +6,302 @@
 //! `serde_wasm_bindgen::Serializer::json_compatible()` so JavaScript receives plain objects
 //! and `null` values instead of `Map` or `undefined`.
 
+use mvf_core::stage0;
 use mvf_core::synthetic::{
     build_minimal_jpeg, build_raw_png, build_tiff_exif, compress_unfiltered_rows, make_ihdr,
 };
-use mvf_core::{AiSafeOptions, InspectOptions, LimitsConfig, MvfError};
-use serde::Serialize;
+use mvf_core::{
+    AiSafeOptions, CleanMode, InspectOptions, InspectReport, LimitsConfig, MvfError,
+    PreflightOptions, RawCleanOptions,
+};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_wasm_bindgen::Serializer;
 use wasm_bindgen::prelude::*;
 
 /// Structured error returned to JavaScript for all Stage 0 guard rejections, HDR fail-closed
-/// gates, and container or pixel decode errors.
+/// gates, invalid options, and container or pixel decode errors.
 #[derive(Debug, Clone, Serialize)]
 struct WasmError {
     code: String,
     message: String,
 }
 
-fn to_js_value<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
-    let serializer = Serializer::json_compatible();
-    value.serialize(&serializer).map_err(|e| {
-        let fallback = WasmError {
-            code: "SERIALIZE_ERROR".to_string(),
-            message: e.to_string(),
-        };
-        fallback
-            .serialize(&Serializer::json_compatible())
-            .unwrap_or_else(|_| JsValue::from_str(&fallback.message))
-    })
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct JsLimitsOptions {
+    max_file_bytes: Option<usize>,
+    max_width: Option<u32>,
+    max_height: Option<u32>,
+    max_dim: Option<u32>,
+    max_pixels: Option<u64>,
+    max_estimated_peak_bytes: Option<u64>,
 }
 
-fn mvf_err_to_js(err: MvfError) -> JsValue {
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct JsCallOptions {
+    limits: Option<JsLimitsOptions>,
+    max_file_bytes: Option<usize>,
+    max_width: Option<u32>,
+    max_height: Option<u32>,
+    max_dim: Option<u32>,
+    max_pixels: Option<u64>,
+    max_estimated_peak_bytes: Option<u64>,
+    expected_mime: Option<String>,
+    filename: Option<String>,
+    mode: Option<String>,
+    max_long_edge: Option<u32>,
+    background_rgb: Option<[u8; 3]>,
+}
+
+impl JsCallOptions {
+    fn to_limits(&self) -> LimitsConfig {
+        let mut cfg = LimitsConfig::default();
+        if let Some(ref lim) = self.limits {
+            if let Some(v) = lim.max_file_bytes {
+                cfg.max_file_bytes = v;
+            }
+            if let Some(v) = lim.max_width {
+                cfg.max_width = Some(v);
+            }
+            if let Some(v) = lim.max_height {
+                cfg.max_height = Some(v);
+            }
+            if let Some(v) = lim.max_dim {
+                cfg.max_dim = v;
+            }
+            if let Some(v) = lim.max_pixels {
+                cfg.max_pixels = v;
+            }
+            if let Some(v) = lim.max_estimated_peak_bytes {
+                cfg.max_estimated_peak_bytes = Some(v);
+            }
+        }
+        if let Some(v) = self.max_file_bytes {
+            cfg.max_file_bytes = v;
+        }
+        if let Some(v) = self.max_width {
+            cfg.max_width = Some(v);
+        }
+        if let Some(v) = self.max_height {
+            cfg.max_height = Some(v);
+        }
+        if let Some(v) = self.max_dim {
+            cfg.max_dim = v;
+        }
+        if let Some(v) = self.max_pixels {
+            cfg.max_pixels = v;
+        }
+        if let Some(v) = self.max_estimated_peak_bytes {
+            cfg.max_estimated_peak_bytes = Some(v);
+        }
+        cfg
+    }
+
+    fn to_preflight_options(&self) -> PreflightOptions {
+        PreflightOptions {
+            expected_mime: self.expected_mime.clone(),
+            filename: self.filename.clone(),
+        }
+    }
+
+    fn to_clean_mode(&self) -> Result<CleanMode, JsValue> {
+        match self.mode.as_deref() {
+            None | Some("design_clean") | Some("designClean") => Ok(CleanMode::DesignClean),
+            Some("ai_safe_export") | Some("aiSafeExport") => Ok(CleanMode::AiSafeExport),
+            Some(other) => Err(make_wasm_err(
+                "INVALID_OPTIONS",
+                format!(
+                    "unsupported mode '{}' (expected 'design_clean' or 'ai_safe_export')",
+                    other
+                ),
+            )),
+        }
+    }
+
+    fn to_raw_clean_options(&self) -> Result<RawCleanOptions, JsValue> {
+        Ok(RawCleanOptions {
+            mode: self.to_clean_mode()?,
+            max_long_edge: self.max_long_edge,
+            background_rgb: self.background_rgb.unwrap_or([255, 255, 255]),
+        })
+    }
+
+    fn to_ai_safe_options(&self) -> AiSafeOptions {
+        let edge = self.max_long_edge.filter(|&e| e > 0);
+        AiSafeOptions {
+            background_rgb: self.background_rgb.unwrap_or([255, 255, 255]),
+            max_width: edge,
+            max_height: edge,
+        }
+    }
+}
+
+fn make_wasm_err(code: &str, message: String) -> JsValue {
     let wasm_err = WasmError {
-        code: err.reason_code().to_string(),
-        message: err.to_string(),
+        code: code.to_string(),
+        message,
     };
     wasm_err
         .serialize(&Serializer::json_compatible())
         .unwrap_or_else(|_| JsValue::from_str(&wasm_err.message))
 }
 
-/// Runs Stage 0 container forensics and Module 2 pixel X-Ray metrics without serializing
-/// diagnostic pixel buffers into JSON.
+fn to_js_value<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
+    let serializer = Serializer::json_compatible();
+    value
+        .serialize(&serializer)
+        .map_err(|e| make_wasm_err("SERIALIZE_ERROR", e.to_string()))
+}
+
+fn mvf_err_to_js(err: MvfError) -> JsValue {
+    make_wasm_err(err.code(), err.to_string())
+}
+
+fn parse_js_options<T: DeserializeOwned + Default>(options: Option<JsValue>) -> Result<T, JsValue> {
+    match options {
+        None => Ok(T::default()),
+        Some(val) if val.is_null() || val.is_undefined() => Ok(T::default()),
+        Some(val) => serde_wasm_bindgen::from_value(val)
+            .map_err(|e| make_wasm_err("INVALID_OPTIONS", format!("invalid options: {}", e))),
+    }
+}
+
+/// Self-describing sanitized raw pixel buffer returned by `clean_raw_pixels`.
+///
+/// Call `take_pixels()` to move ownership of the pixel bytes into a standalone JS `Uint8Array`
+/// and always call `.free()` in a `finally` block to release WASM linear memory promptly.
 #[wasm_bindgen]
-pub fn inspect(bytes: &[u8]) -> Result<JsValue, JsValue> {
-    let limits = LimitsConfig::default();
-    let opts = InspectOptions {
-        include_xray_buffers: false,
-    };
-    let report = mvf_core::inspect(bytes, &limits, &opts).map_err(mvf_err_to_js)?;
+pub struct SanitizedPixels {
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    stride: u32,
+    channels: u8,
+    alpha_mode: &'static str,
+    color_space: &'static str,
+    exif_applied: bool,
+    report: InspectReport,
+}
+
+#[wasm_bindgen]
+impl SanitizedPixels {
+    #[wasm_bindgen(getter)]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn stride(&self) -> u32 {
+        self.stride
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn channels(&self) -> u8 {
+        self.channels
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn alpha_mode(&self) -> String {
+        self.alpha_mode.to_string()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn color_space(&self) -> String {
+        self.color_space.to_string()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn exif_applied(&self) -> bool {
+        self.exif_applied
+    }
+
+    /// Returns the full v1.2.0 three-phase inspection and sanitization report as a plain JS object.
+    pub fn report(&self) -> Result<JsValue, JsValue> {
+        to_js_value(&self.report)
+    }
+
+    /// Transfers the sanitized pixel bytes into an owned JS `Uint8Array` via `std::mem::take`
+    /// so subsequent `WebAssembly.Memory.grow` calls can never detach a borrowed view.
+    pub fn take_pixels(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.pixels)
+    }
+}
+
+/// Runs zero-decode Stage 0 preflight inspection without allocating any pixel buffer.
+#[wasm_bindgen]
+pub fn preflight(bytes: &[u8], options: Option<JsValue>) -> Result<JsValue, JsValue> {
+    let opts: JsCallOptions = parse_js_options(options)?;
+    let limits = opts.to_limits();
+    let pf_opts = opts.to_preflight_options();
+    let report = mvf_core::preflight(bytes, &limits, &pf_opts).map_err(mvf_err_to_js)?;
     to_js_value(&report)
 }
 
-/// Runs Mode A (`design_clean`) with default limits and returns canonical PNG bytes.
+/// Runs Stage 0 structural checks and Stage 1 pixel inspection without serializing
+/// diagnostic RGB buffers into JSON.
 #[wasm_bindgen]
-pub fn design_clean(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
-    let limits = LimitsConfig::default();
+pub fn inspect(bytes: &[u8], options: Option<JsValue>) -> Result<JsValue, JsValue> {
+    let opts: JsCallOptions = parse_js_options(options)?;
+    let limits = opts.to_limits();
+    let pf_opts = opts.to_preflight_options();
+    let inspect_opts = InspectOptions {
+        include_xray_buffers: false,
+    };
+    let report = mvf_core::inspect_with_preflight(bytes, &limits, &inspect_opts, &pf_opts)
+        .map_err(mvf_err_to_js)?;
+    to_js_value(&report)
+}
+
+/// Runs Mode A (`design_clean`) and returns deterministic canonical PNG bytes.
+#[wasm_bindgen]
+pub fn design_clean(bytes: &[u8], options: Option<JsValue>) -> Result<Vec<u8>, JsValue> {
+    let opts: JsCallOptions = parse_js_options(options)?;
+    let limits = opts.to_limits();
     let output = mvf_core::design_clean(bytes, &limits).map_err(mvf_err_to_js)?;
     Ok(output.png_bytes)
 }
 
-/// Runs Mode B (`ai_safe_export`) with default limits and options (solid `#FFFFFF` flatten,
-/// no forced downscale) and returns canonical RGB PNG bytes.
+/// Runs Mode B (`ai_safe_export`) and returns deterministic canonical RGB PNG bytes.
 #[wasm_bindgen]
-pub fn ai_safe_export(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
-    let limits = LimitsConfig::default();
-    let opts = AiSafeOptions::default();
-    let output = mvf_core::ai_safe_export(bytes, &limits, &opts).map_err(mvf_err_to_js)?;
+pub fn ai_safe_export(bytes: &[u8], options: Option<JsValue>) -> Result<Vec<u8>, JsValue> {
+    let opts: JsCallOptions = parse_js_options(options)?;
+    let limits = opts.to_limits();
+    let ai_opts = opts.to_ai_safe_options();
+    let output = mvf_core::ai_safe_export(bytes, &limits, &ai_opts).map_err(mvf_err_to_js)?;
     Ok(output.png_bytes)
+}
+
+/// Sanitizes an image directly to a self-describing raw sRGB pixel buffer without PNG encoding.
+#[wasm_bindgen]
+pub fn clean_raw_pixels(bytes: &[u8], options: Option<JsValue>) -> Result<SanitizedPixels, JsValue> {
+    let opts: JsCallOptions = parse_js_options(options)?;
+    let limits = opts.to_limits();
+    let raw_opts = opts.to_raw_clean_options()?;
+    let pf_opts = opts.to_preflight_options();
+    let mut out = mvf_core::clean_raw_pixels(bytes, &limits, &raw_opts).map_err(mvf_err_to_js)?;
+
+    if let Some(mismatch) = stage0::check_format_mismatch(out.report.structural.format, &pf_opts) {
+        out.report.findings.insert(0, mismatch);
+    }
+
+    Ok(SanitizedPixels {
+        pixels: out.pixels,
+        width: out.width,
+        height: out.height,
+        stride: out.stride,
+        channels: out.channels,
+        alpha_mode: out.alpha_mode,
+        color_space: out.color_space,
+        exif_applied: out.exif_applied,
+        report: out.report,
+    })
 }
 
 /// Returns a deterministic 160x120 transparent PNG containing clearly visible hidden RGB artwork
@@ -159,11 +388,14 @@ pub fn reveal_raw_rgba(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
         include_xray_buffers: true,
     };
     let report = mvf_core::inspect(bytes, &limits, &opts).map_err(mvf_err_to_js)?;
-    let buffers = report.xray.buffers.ok_or_else(|| {
-        mvf_err_to_js(MvfError::DecodeError(
-            "X-Ray raw RGB buffer unavailable".to_string(),
-        ))
-    })?;
+    let buffers = report
+        .pixel_inspection
+        .and_then(|pi| pi.buffers)
+        .ok_or_else(|| {
+            mvf_err_to_js(MvfError::DecodeError(
+                "X-Ray raw RGB buffer unavailable".to_string(),
+            ))
+        })?;
 
     let pixel_count = (buffers.width as usize)
         .checked_mul(buffers.height as usize)

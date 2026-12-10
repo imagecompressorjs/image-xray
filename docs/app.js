@@ -15,10 +15,13 @@ const els = {
   workspace: document.getElementById("workspace"),
   metricDims: document.getElementById("metric-dims"),
   metricSize: document.getElementById("metric-size"),
+  metricPreflight: document.getElementById("metric-preflight"),
   metricTime: document.getElementById("metric-time"),
   btnDownload: document.getElementById("btn-download"),
   findingsList: document.getElementById("findings-list"),
   findingsClean: document.getElementById("findings-clean"),
+  removedSection: document.getElementById("removed-section"),
+  removedList: document.getElementById("removed-list"),
   revealBar: document.getElementById("reveal-bar"),
   toggleReveal: document.getElementById("toggle-reveal"),
   beforeMeta: document.getElementById("before-meta"),
@@ -38,7 +41,9 @@ const state = {
   inputBytes: null,
   cleanedBytes: null,
   report: null,
-  elapsedMs: null,
+  preflightMs: null,
+  inspectMs: null,
+  cleanMs: null,
   activeJobId: 0,
   activeRevealId: 0,
   beforeUrl: null,
@@ -88,129 +93,20 @@ function updateModeButtons() {
   els.modeAi.setAttribute("aria-pressed", String(!isDesign));
 }
 
-function formatConflict(conflict) {
-  if (typeof conflict === "string") {
-    return conflict;
-  }
-  if (conflict && typeof conflict === "object") {
-    if (conflict.SrgbWithNonCanonicalGama) {
-      return `SrgbWithNonCanonicalGama (gAMA=${conflict.SrgbWithNonCanonicalGama.gama})`;
-    }
-    if (conflict.DuplicateColorChunk) {
-      const info = conflict.DuplicateColorChunk;
-      const tag = Array.isArray(info.chunk_type)
-        ? String.fromCharCode(...info.chunk_type)
-        : String(info.chunk_type);
-      return `DuplicateColorChunk (${tag} x${info.count})`;
-    }
-  }
-  return JSON.stringify(conflict);
-}
-
-function formatCicp(c) {
-  return `[${c.colour_primaries}, ${c.transfer_characteristics}, ${c.matrix_coefficients}, ${c.video_full_range_flag}]`;
-}
-
-function buildTriggeredFindings(report) {
-  const f = report.forensics;
-  const x = report.xray;
-  const findings = [];
-
-  if (f.trailing_bytes > 0) {
-    findings.push({
-      label: "Trailing Bytes",
-      detail: `${f.trailing_bytes.toLocaleString()} B after container end`,
-      isError: false,
-    });
-  }
-
-  if (x.zero_alpha_non_uniform_rgb_count > 0) {
-    findings.push({
-      label: "Hidden Alpha=0 RGB",
-      detail: `${x.zero_alpha_non_uniform_rgb_pct.toFixed(1)}% (${x.zero_alpha_non_uniform_rgb_count.toLocaleString()} px)`,
-      isError: false,
-    });
-  }
-
-  if (f.exif_orientation !== 1) {
-    findings.push({
-      label: "EXIF Orientation != 1",
-      detail: `Orientation=${f.exif_orientation} (raw ${f.raw_width}x${f.raw_height} -> upright ${f.oriented_width}x${f.oriented_height})`,
-      isError: false,
-    });
-  }
-
-  if (f.icc_is_non_srgb) {
-    findings.push({
-      label: "Non-sRGB ICC Profile",
-      detail: `${formatBytes(f.icc_profile_bytes)} (baked to sRGB)`,
-      isError: false,
-    });
-  }
-
-  if (Array.isArray(f.color_conflicts) && f.color_conflicts.length > 0) {
-    findings.push({
-      label: "Conflicting Color Chunks",
-      detail: f.color_conflicts.map(formatConflict).join(", "),
-      isError: false,
-    });
-  }
-
-  if (f.has_hdr_cicp) {
-    const activeCicp =
-      f.cicp && (f.cicp.transfer_characteristics === 16 || f.cicp.transfer_characteristics === 18)
-        ? f.cicp
-        : f.icc_cicp;
-    const codeText = activeCicp ? `cICP ${formatCicp(activeCicp)}` : "HDR transfer";
-    findings.push({
-      label: "HDR cICP Fail-Closed",
-      detail: `${codeText} (refused to prevent silent tone-map destruction)`,
-      isError: true,
-    });
-  }
-
-  if (f.is_apng) {
-    findings.push({
-      label: "APNG",
-      detail: "Animated PNG chunks detected (static frame only)",
-      isError: false,
-    });
-  }
-
-  if (f.has_jpeg_mpf) {
-    findings.push({
-      label: "JPEG APP2 MPF",
-      detail: "Multi-Picture Format segment detected",
-      isError: false,
-    });
-  }
-
-  if (f.is_indexed_plte_trns) {
-    findings.push({
-      label: "Indexed PLTE+tRNS",
-      detail: "Palette transparency expanded to straight RGBA",
-      isError: false,
-    });
-  }
-
-  return findings;
-}
-
 function isTransparentPng(report) {
-  if (!report) {
+  if (!report || !report.structural) {
     return false;
   }
-  const f = report.forensics;
-  const x = report.xray;
-  if (f.format !== "Png") {
+  const s = report.structural;
+  const pi = report.pixel_inspection;
+  if (s.format !== "png") {
     return false;
   }
   return (
-    x.zero_alpha_pixel_count > 0 ||
-    x.has_semi_transparent_pixels ||
-    f.has_trns ||
-    f.png_color_type === 4 ||
-    f.png_color_type === 6
+    (pi && (pi.zero_alpha_pixel_count > 0 || pi.has_semi_transparent)) ||
+    s.has_trns ||
+    s.color_type === 4 ||
+    s.color_type === 6
   );
 }
 
@@ -241,7 +137,13 @@ function setStandardPreviews() {
   els.afterCanvas.hidden = true;
 
   if (state.inputBytes) {
-    const beforeBlob = new Blob([state.inputBytes], { type: state.mime });
+    const previewMime =
+      state.report && state.report.structural
+        ? state.report.structural.format === "jpeg"
+          ? "image/jpeg"
+          : "image/png"
+        : state.mime;
+    const beforeBlob = new Blob([state.inputBytes], { type: previewMime });
     state.beforeUrl = URL.createObjectURL(beforeBlob);
     els.beforeImg.src = state.beforeUrl;
     els.beforeImg.hidden = false;
@@ -284,26 +186,72 @@ function requestRevealBuffers() {
   );
 }
 
+function renderFindings(findings) {
+  els.findingsList.replaceChildren();
+  const list = Array.isArray(findings) ? findings : [];
+  if (list.length === 0) {
+    els.findingsClean.hidden = false;
+    return;
+  }
+  els.findingsClean.hidden = true;
+  for (const item of list) {
+    const badge = document.createElement("div");
+    const sev = item.severity === "reject" ? "is-reject" : item.severity === "info" ? "is-info" : "is-warn";
+    badge.className = `finding-badge ${sev}`;
+
+    const code = document.createElement("span");
+    code.className = "finding-label";
+    code.textContent = item.code + ":";
+
+    const detail = document.createElement("span");
+    detail.className = "finding-detail";
+    detail.textContent = item.message;
+
+    badge.append(code, detail);
+    els.findingsList.append(badge);
+  }
+}
+
+function renderRemovedCategories(sanitization) {
+  els.removedList.replaceChildren();
+  const removed =
+    sanitization && Array.isArray(sanitization.removed_categories)
+      ? sanitization.removed_categories
+      : [];
+  if (removed.length === 0) {
+    els.removedSection.hidden = true;
+    return;
+  }
+  els.removedSection.hidden = false;
+  for (const cat of removed) {
+    const chip = document.createElement("span");
+    chip.className = "removed-chip";
+    chip.textContent = cat;
+    els.removedList.append(chip);
+  }
+}
+
 function renderResult(msg) {
   state.report = msg.report;
   state.cleanedBytes = msg.cleanedBytes || null;
-  state.elapsedMs = typeof msg.elapsedMs === "number" ? msg.elapsedMs : null;
+  state.preflightMs = typeof msg.preflightMs === "number" ? msg.preflightMs : null;
+  state.inspectMs = typeof msg.inspectMs === "number" ? msg.inspectMs : null;
+  state.cleanMs = typeof msg.cleanMs === "number" ? msg.cleanMs : null;
 
   showError(msg.ok ? null : msg.error);
 
-  if (!state.report) {
+  if (!state.report || !state.report.structural) {
     els.workspace.hidden = true;
     els.btnDownload.disabled = true;
     return;
   }
 
   els.workspace.hidden = false;
-  const f = state.report.forensics;
-  const x = state.report.xray;
+  const s = state.report.structural;
 
-  els.metricDims.textContent = `${x.width} x ${x.height}`;
+  els.metricDims.textContent = `${s.width} x ${s.height}`;
 
-  const inLen = state.inputBytes ? state.inputBytes.byteLength : f.file_bytes;
+  const inLen = state.inputBytes ? state.inputBytes.byteLength : s.file_bytes;
   if (state.cleanedBytes) {
     const outLen = state.cleanedBytes.byteLength;
     const deltaPct = inLen > 0 ? ((outLen - inLen) / inLen) * 100 : 0;
@@ -315,36 +263,23 @@ function renderResult(msg) {
     els.btnDownload.disabled = true;
   }
 
-  els.metricTime.textContent =
-    state.elapsedMs !== null ? `${state.elapsedMs.toFixed(1)} ms` : "n/a";
+  els.metricPreflight.textContent =
+    state.preflightMs !== null ? `${state.preflightMs.toFixed(2)} ms` : "n/a";
 
-  els.beforeMeta.textContent = `${f.format} ${formatBytes(inLen)}`;
+  const inspectPart =
+    state.inspectMs !== null ? `${state.inspectMs.toFixed(1)} ms` : "n/a";
+  const cleanPart =
+    state.cleanMs !== null ? `${state.cleanMs.toFixed(1)} ms` : "n/a";
+  els.metricTime.textContent = `${inspectPart} / ${cleanPart}`;
+
+  els.beforeMeta.textContent = `${s.format.toUpperCase()} ${formatBytes(inLen)}`;
   els.afterMeta.textContent = state.cleanedBytes
     ? `${state.mode === "ai_safe_export" ? "AI-Safe PNG" : "Design Clean PNG"} ${formatBytes(state.cleanedBytes.byteLength)}`
     : "Blocked";
 
-  // Render triggered findings only
-  const findings = buildTriggeredFindings(state.report);
-  els.findingsList.replaceChildren();
-  if (findings.length === 0) {
-    els.findingsClean.hidden = false;
-  } else {
-    els.findingsClean.hidden = true;
-    for (const item of findings) {
-      const badge = document.createElement("div");
-      badge.className = item.isError ? "finding-badge is-error" : "finding-badge";
-      const label = document.createElement("span");
-      label.className = "finding-label";
-      label.textContent = item.label + ":";
-      const detail = document.createElement("span");
-      detail.className = "finding-detail";
-      detail.textContent = item.detail;
-      badge.append(label, detail);
-      els.findingsList.append(badge);
-    }
-  }
+  renderFindings(state.report.findings);
+  renderRemovedCategories(state.report.sanitization);
 
-  // Show reveal toggle only for transparent PNGs
   const showReveal = isTransparentPng(state.report);
   els.revealBar.hidden = !showReveal;
   if (!showReveal) {
@@ -373,6 +308,8 @@ function runCurrentFile() {
       id: jobId,
       bytes: copy,
       mode: state.mode,
+      filename: state.filename,
+      mime: state.mime,
     },
     [copy.buffer]
   );
@@ -383,7 +320,7 @@ function loadUserFile(file) {
     return;
   }
   state.filename = file.name || "image";
-  state.mime = file.type || (state.filename.toLowerCase().endsWith(".png") ? "image/png" : "image/jpeg");
+  state.mime = file.type || "";
   els.fileName.textContent = `${state.filename} (${formatBytes(file.size)})`;
 
   const reader = new FileReader();
@@ -449,8 +386,8 @@ worker.addEventListener("message", (event) => {
       setStandardPreviews();
       return;
     }
-    const w = state.report.xray.width;
-    const h = state.report.xray.height;
+    const w = state.report.structural.width;
+    const h = state.report.structural.height;
     if (paintCanvas(els.beforeCanvas, msg.originalRgba, w, h)) {
       els.beforeImg.hidden = true;
     }

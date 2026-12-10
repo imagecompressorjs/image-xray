@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>mvf: Single-Worker WASM Benchmark</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <main class="shell">
+    <header class="header">
+      <h1>mvf benchmark</h1>
+      <p class="subtitle">Single-worker WebAssembly wall-clock time and linear memory (MB). Runs 100% locally.</p>
+    </header>
+
+    <section class="controls-bar" aria-label="Benchmark input">
+      <div id="bench-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop a PNG or JPEG file or click to choose">
+        <input id="bench-file-input" type="file" accept="image/png,image/jpeg,.png,.jpg,.jpeg,.jfif,.apng" hidden />
+        <span class="dropzone-primary">Drop a PNG or JPEG file to benchmark, or click to choose</span>
+        <span id="bench-file-name" class="dropzone-file"></span>
+      </div>
+
+      <div class="toolbar-row">
+        <div class="sample-group" role="group" aria-label="Synthetic benchmark presets">
+          <button id="btn-bench-8mp" type="button" class="btn btn-primary">
+            Run 8 MP Synthetic (3840 x 2160 RGBA)
+          </button>
+          <button id="btn-bench-16mp" type="button" class="btn btn-secondary">
+            Run 16 MP Synthetic (4000 x 4000 RGBA)
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <div id="bench-status" class="busy-line" hidden></div>
+
+    <section id="bench-error" class="error-banner" role="alert" hidden>
+      <strong id="bench-error-code"></strong>
+      <span id="bench-error-message"></span>
+    </section>
+
+    <section id="bench-results" class="workspace" hidden>
+      <div class="summary-bar" aria-label="Benchmark summary">
+        <div class="metric">
+          <span class="metric-label">Input</span>
+          <span id="res-label" class="metric-value"></span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Dimensions</span>
+          <span id="res-dims" class="metric-value"></span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Input Size</span>
+          <span id="res-size" class="metric-value"></span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Peak WASM Linear Memory</span>
+          <span id="res-peak" class="metric-value"></span>
+        </div>
+      </div>
+
+      <div class="bench-table-wrap">
+        <table class="bench-table" aria-label="Stage benchmark timings">
+          <thead>
+            <tr>
+              <th>Stage</th>
+              <th class="num">Wall Time (ms)</th>
+              <th class="num">ms / MP</th>
+              <th class="num">WASM Memory (MB)</th>
+              <th class="num">Peak WASM (MB)</th>
+              <th>Output Detail</th>
+            </tr>
+          </thead>
+          <tbody id="bench-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <a href="./index.html">Back to X-Ray Testbench</a>
+    </footer>
+  </main>
+
+  <script type="module">
+    const worker = new Worker("./bench-worker.js", { type: "module" });
+
+    const els = {
+      dropzone: document.getElementById("bench-dropzone"),
+      fileInput: document.getElementById("bench-file-input"),
+      fileName: document.getElementById("bench-file-name"),
+      btn8mp: document.getElementById("btn-bench-8mp"),
+      btn16mp: document.getElementById("btn-bench-16mp"),
+      status: document.getElementById("bench-status"),
+      errorBox: document.getElementById("bench-error"),
+      errorCode: document.getElementById("bench-error-code"),
+      errorMsg: document.getElementById("bench-error-message"),
+      results: document.getElementById("bench-results"),
+      resLabel: document.getElementById("res-label"),
+      resDims: document.getElementById("res-dims"),
+      resSize: document.getElementById("res-size"),
+      resPeak: document.getElementById("res-peak"),
+      tbody: document.getElementById("bench-tbody"),
+    };
+
+    let activeId = 0;
+
+    function setBusy(isBusy, text = "") {
+      els.btn8mp.disabled = isBusy;
+      els.btn16mp.disabled = isBusy;
+      els.status.textContent = text;
+      els.status.hidden = !text;
+    }
+
+    function showError(err) {
+      if (!err) {
+        els.errorBox.hidden = true;
+        els.errorCode.textContent = "";
+        els.errorMsg.textContent = "";
+        return;
+      }
+      els.errorCode.textContent = err.code || "ERROR";
+      els.errorMsg.textContent = err.message || "Benchmark failed.";
+      els.errorBox.hidden = false;
+    }
+
+    function formatBytes(n) {
+      if (n < 1024) return `${n} B`;
+      if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+      return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+    }
+
+    function renderResult(result) {
+      els.results.hidden = false;
+      els.resLabel.textContent = result.label;
+      els.resDims.textContent = `${result.width} x ${result.height} (${result.megapixels.toFixed(2)} MP)`;
+      els.resSize.textContent = formatBytes(result.inputBytes);
+      els.resPeak.textContent = `${result.peakWasmMemoryMb.toFixed(2)} MB`;
+
+      els.tbody.replaceChildren();
+      for (const row of result.stages) {
+        const tr = document.createElement("tr");
+        const msPerMp = result.megapixels > 0 ? row.ms / result.megapixels : row.ms;
+
+        const cells = [
+          { text: row.stage, num: false },
+          { text: row.ms.toFixed(2), num: true },
+          { text: msPerMp.toFixed(2), num: true },
+          { text: row.memMb.toFixed(2), num: true },
+          { text: row.peakMb.toFixed(2), num: true },
+          { text: row.detail || "", num: false },
+        ];
+        for (const c of cells) {
+          const td = document.createElement("td");
+          if (c.num) td.className = "num";
+          td.textContent = c.text;
+          tr.append(td);
+        }
+        els.tbody.append(tr);
+      }
+    }
+
+    function runSynthetic(width, height, label) {
+      const id = ++activeId;
+      showError(null);
+      els.fileName.textContent = label;
+      setBusy(true, `Starting ${label}...`);
+      worker.postMessage({ type: "bench_synthetic", id, width, height, label });
+    }
+
+    function runUserFile(file) {
+      if (!file) return;
+      const id = ++activeId;
+      showError(null);
+      els.fileName.textContent = `${file.name} (${formatBytes(file.size)})`;
+      setBusy(true, `Reading ${file.name}...`);
+      const reader = new FileReader();
+      reader.onload = () => {
+        const bytes = new Uint8Array(reader.result);
+        worker.postMessage(
+          {
+            type: "bench_file",
+            id,
+            bytes,
+            filename: file.name || "image",
+            mime: file.type || "",
+          },
+          [bytes.buffer]
+        );
+      };
+      reader.onerror = () => {
+        setBusy(false);
+        showError({ code: "FILE_READ_ERROR", message: "Could not read selected file." });
+      };
+      reader.readAsArrayBuffer(file);
+    }
+
+    worker.addEventListener("message", (event) => {
+      const msg = event.data;
+      if (!msg || typeof msg !== "object" || msg.id !== activeId) {
+        return;
+      }
+      if (msg.type === "bench_status") {
+        els.status.textContent = msg.status;
+        els.status.hidden = false;
+        return;
+      }
+      if (msg.type === "bench_result") {
+        setBusy(false, "");
+        if (!msg.ok) {
+          showError(msg.error);
+          return;
+        }
+        renderResult(msg.result);
+      }
+    });
+
+    worker.addEventListener("error", (event) => {
+      setBusy(false, "");
+      showError({
+        code: "WORKER_ERROR",
+        message: event.message || "Benchmark worker failed.",
+      });
+    });
+
+    els.btn8mp.addEventListener("click", () =>
+      runSynthetic(3840, 2160, "8 MP Synthetic (3840 x 2160 RGBA)")
+    );
+    els.btn16mp.addEventListener("click", () =>
+      runSynthetic(4000, 4000, "16 MP Synthetic (4000 x 4000 RGBA)")
+    );
+
+    els.dropzone.addEventListener("click", () => els.fileInput.click());
+    els.dropzone.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        els.fileInput.click();
+      }
+    });
+    els.fileInput.addEventListener("change", () => {
+      if (els.fileInput.files && els.fileInput.files.length > 0) {
+        runUserFile(els.fileInput.files[0]);
+        els.fileInput.value = "";
+      }
+    });
+    for (const evName of ["dragenter", "dragover"]) {
+      els.dropzone.addEventListener(evName, (event) => {
+        event.preventDefault();
+        els.dropzone.classList.add("is-dragover");
+      });
+    }
+    for (const evName of ["dragleave", "drop"]) {
+      els.dropzone.addEventListener(evName, (event) => {
+        event.preventDefault();
+        els.dropzone.classList.remove("is-dragover");
+      });
+    }
+    els.dropzone.addEventListener("drop", (event) => {
+      const files = event.dataTransfer && event.dataTransfer.files;
+      if (files && files.length > 0) {
+        runUserFile(files[0]);
+      }
+    });
+  </script>
+</body>
+</html>

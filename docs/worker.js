@@ -48,45 +48,101 @@ function toTransferableBytes(u8) {
   return new Uint8Array(u8);
 }
 
-function runInspectAndClean(wasm, bytes, mode) {
-  let report;
+function runPreflightInspectAndClean(wasm, bytes, mode, filename, expectedMime) {
+  const preflightOpts = {};
+  if (filename) {
+    preflightOpts.filename = filename;
+  }
+  if (expectedMime) {
+    preflightOpts.expectedMime = expectedMime;
+  }
+
+  const tPreflight = performance.now();
   try {
-    report = wasm.inspect(bytes);
+    wasm.preflight(bytes, preflightOpts);
   } catch (err) {
+    const preflightMs = performance.now() - tPreflight;
+    return {
+      ok: false,
+      stage: "preflight",
+      error: normalizeError(err),
+      report: null,
+      cleanedBytes: null,
+      preflightMs,
+      inspectMs: null,
+      cleanMs: null,
+    };
+  }
+  const preflightMs = performance.now() - tPreflight;
+
+  const tInspect = performance.now();
+  let inspectReport;
+  try {
+    inspectReport = wasm.inspect(bytes, preflightOpts);
+  } catch (err) {
+    const inspectMs = performance.now() - tInspect;
     return {
       ok: false,
       stage: "inspect",
       error: normalizeError(err),
       report: null,
       cleanedBytes: null,
-      elapsedMs: null,
+      preflightMs,
+      inspectMs,
+      cleanMs: null,
     };
   }
+  const inspectMs = performance.now() - tInspect;
 
-  const start = performance.now();
+  const tClean = performance.now();
   try {
     const cleaned =
       mode === "ai_safe_export"
         ? wasm.ai_safe_export(bytes)
         : wasm.design_clean(bytes);
-    const elapsedMs = performance.now() - start;
+    const cleanMs = performance.now() - tClean;
+
+    // Collect full v1.2 three-phase report (including sanitization.removed_categories)
+    // via clean_raw_pixels and always free SanitizedPixels in finally.
+    let finalReport = inspectReport;
+    let rawHandle = null;
+    try {
+      const rawOpts = { mode };
+      if (filename) {
+        rawOpts.filename = filename;
+      }
+      if (expectedMime) {
+        rawOpts.expectedMime = expectedMime;
+      }
+      rawHandle = wasm.clean_raw_pixels(bytes, rawOpts);
+      finalReport = rawHandle.report();
+    } finally {
+      if (rawHandle) {
+        rawHandle.free();
+      }
+    }
+
     return {
       ok: true,
       stage: "done",
       error: null,
-      report,
+      report: finalReport,
       cleanedBytes: toTransferableBytes(cleaned),
-      elapsedMs,
+      preflightMs,
+      inspectMs,
+      cleanMs,
     };
   } catch (err) {
-    const elapsedMs = performance.now() - start;
+    const cleanMs = performance.now() - tClean;
     return {
       ok: false,
       stage: "clean",
       error: normalizeError(err),
-      report,
+      report: inspectReport,
       cleanedBytes: null,
-      elapsedMs,
+      preflightMs,
+      inspectMs,
+      cleanMs,
     };
   }
 }
@@ -105,7 +161,13 @@ self.addEventListener("message", async (event) => {
     if (type === "process") {
       const inputBytes =
         msg.bytes instanceof Uint8Array ? msg.bytes : new Uint8Array(msg.bytes);
-      const res = runInspectAndClean(wasm, inputBytes, msg.mode);
+      const res = runPreflightInspectAndClean(
+        wasm,
+        inputBytes,
+        msg.mode,
+        msg.filename || "",
+        msg.mime || ""
+      );
       const transfers = res.cleanedBytes ? [res.cleanedBytes.buffer] : [];
       self.postMessage({ type: "process_result", id, ...res }, transfers);
       return;
@@ -125,7 +187,13 @@ self.addEventListener("message", async (event) => {
         mime = "image/png";
       }
 
-      const res = runInspectAndClean(wasm, sampleRaw, msg.mode);
+      const res = runPreflightInspectAndClean(
+        wasm,
+        sampleRaw,
+        msg.mode,
+        filename,
+        mime
+      );
       const inputBytes = toTransferableBytes(sampleRaw);
       const transfers = [inputBytes.buffer];
       if (res.cleanedBytes) {
@@ -192,7 +260,9 @@ self.addEventListener("message", async (event) => {
       error: normalized,
       report: null,
       cleanedBytes: null,
-      elapsedMs: null,
+      preflightMs: null,
+      inspectMs: null,
+      cleanMs: null,
       originalRgba: null,
       cleanedRgba: null,
     });

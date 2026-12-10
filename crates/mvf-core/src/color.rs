@@ -2,14 +2,14 @@ use moxcms::{ColorProfile, Layout, TransformOptions};
 
 use crate::stage0::Stage0Result;
 use crate::types::{
-    ChrmInfo, CicpInfo, ColorAuthority, ColorConflict, ForensicReport, MvfError,
+    ChrmInfo, CicpInfo, ColorAuthority, ColorConflict, MvfError, StructuralReport,
 };
 
-/// Canonical sRGB `gAMA` integer (1 / 2.2 * 100_000 = 45455) with ±10 tolerance.
+/// Canonical sRGB `gAMA` integer (1 / 2.2 * 100_000 = 45455) with +/-10 tolerance.
 const CANONICAL_SRGB_GAMA: u32 = 45_455;
 const GAMA_TOLERANCE: u32 = 10;
 
-/// Canonical sRGB `cHRM` tuple with ±10 tolerance per coordinate.
+/// Canonical sRGB `cHRM` tuple with +/-10 tolerance per coordinate.
 const CANONICAL_SRGB_CHRM: [u32; 8] = [
     31_270, 32_900, 64_000, 33_000, 30_000, 60_000, 15_000, 6_000,
 ];
@@ -149,7 +149,7 @@ fn probe_icc_is_non_srgb(icc: &[u8], icc_cicp: Option<CicpInfo>) -> bool {
 }
 
 /// Populates PNG Third Edition color authority, HDR flags, embedded ICC cICP, and strictly factual
-/// color conflicts in `stage0.forensics`.
+/// color conflicts in `stage0.structural`.
 pub fn populate_color_forensics(stage0: &mut Stage0Result) {
     let icc_cicp = stage0.icc_profile.as_deref().and_then(extract_icc_cicp);
     let icc_is_non_srgb = stage0
@@ -157,20 +157,20 @@ pub fn populate_color_forensics(stage0: &mut Stage0Result) {
         .as_deref()
         .map_or(false, |icc| probe_icc_is_non_srgb(icc, icc_cicp));
 
-    let f = &mut stage0.forensics;
-    f.icc_cicp = icc_cicp;
-    f.icc_is_non_srgb = icc_is_non_srgb;
-    f.has_hdr_cicp = f.cicp.map_or(false, CicpInfo::is_hdr_transfer)
+    let s = &mut stage0.structural;
+    s.icc_cicp = icc_cicp;
+    s.has_non_srgb_icc = icc_is_non_srgb;
+    s.has_hdr_cicp = s.cicp.map_or(false, CicpInfo::is_hdr_transfer)
         || icc_cicp.map_or(false, CicpInfo::is_hdr_transfer);
 
     // W3C PNG Third Edition precedence: cICP -> iCCP -> sRGB -> gAMA + cHRM -> untagged sRGB.
-    f.color_authority = if f.cicp.is_some() {
+    s.color_authority = if s.cicp.is_some() {
         ColorAuthority::Cicp
-    } else if f.has_icc_profile {
+    } else if s.has_iccp {
         ColorAuthority::Iccp
-    } else if f.has_srgb_chunk {
+    } else if s.has_srgb {
         ColorAuthority::Srgb
-    } else if f.gama.is_some() || f.chrm.is_some() {
+    } else if s.gama.is_some() || s.chrm.is_some() {
         ColorAuthority::GamaChrm
     } else {
         ColorAuthority::UntaggedSrgb
@@ -211,19 +211,19 @@ pub fn populate_color_forensics(stage0: &mut Stage0Result) {
     }
 
     // Rule 1: iCCP coexisting with sRGB is explicitly forbidden by the PNG specification.
-    if f.has_icc_profile && f.has_srgb_chunk {
+    if s.has_iccp && s.has_srgb {
         conflicts.push(ColorConflict::IccpWithSrgb);
     }
 
-    // Rule 2: sRGB coexisting with non-canonical gAMA (outside 45455 ± 10) or non-sRGB cHRM.
-    // Benign spec fallback (sRGB + gAMA 45455 ± 10 + sRGB cHRM ± 10) is NEVER flagged.
-    if f.has_srgb_chunk {
-        if let Some(g) = f.gama {
+    // Rule 2: sRGB coexisting with non-canonical gAMA (outside 45455 +/- 10) or non-sRGB cHRM.
+    // Benign spec fallback (sRGB + gAMA 45455 +/- 10 + sRGB cHRM +/- 10) is NEVER flagged.
+    if s.has_srgb {
+        if let Some(g) = s.gama {
             if !is_canonical_srgb_gama(g) {
                 conflicts.push(ColorConflict::SrgbWithNonCanonicalGama { gama: g });
             }
         }
-        if let Some(c) = f.chrm {
+        if let Some(c) = s.chrm {
             if !is_canonical_srgb_chrm(c) {
                 conflicts.push(ColorConflict::SrgbWithNonCanonicalChrm);
             }
@@ -231,11 +231,11 @@ pub fn populate_color_forensics(stage0: &mut Stage0Result) {
     }
 
     // Rule 3: cICP coexisting with disagreeing sRGB or iCCP.
-    if let Some(c) = f.cicp {
-        if f.has_srgb_chunk && !c.is_srgb() {
+    if let Some(c) = s.cicp {
+        if s.has_srgb && !c.is_srgb() {
             conflicts.push(ColorConflict::CicpDisagreesWithSrgb);
         }
-        if f.has_icc_profile {
+        if s.has_iccp {
             let disagrees = match icc_cicp {
                 Some(ic) => ic != c,
                 None => (!c.is_srgb() && !icc_is_non_srgb) || (c.is_srgb() && icc_is_non_srgb),
@@ -248,13 +248,14 @@ pub fn populate_color_forensics(stage0: &mut Stage0Result) {
 
     // Note: iCCP + legacy gAMA (without sRGB) is recorded factually without TRC heuristics
     // and is NOT flagged as a conflict; iCCP takes authority when baking to 8-bit sRGB.
-    f.color_conflicts = conflicts;
+    s.color_conflicts = conflicts;
 }
 
-/// Fail-closed HDR & unsupported cICP gate enforced by Module 3 cleaners (`design_clean`, `ai_safe_export`).
-/// Module 1/2 `inspect()` intentionally skips this gate so HDR images can still be inspected.
-pub fn validate_cleanable_color(forensics: &ForensicReport) -> Result<(), MvfError> {
-    if let Some(cicp) = forensics.cicp {
+/// Fail-closed HDR and unsupported cICP gate enforced by cleaners (`design_clean`, `ai_safe_export`,
+/// `clean_raw_pixels`). `preflight()` and `inspect()` intentionally skip this gate so HDR images
+/// can still be inspected.
+pub fn validate_cleanable_color(structural: &StructuralReport) -> Result<(), MvfError> {
+    if let Some(cicp) = structural.cicp {
         if cicp.is_hdr_transfer() {
             return Err(MvfError::UnsupportedHdrTransfer {
                 transfer: cicp.transfer_characteristics,
@@ -265,7 +266,7 @@ pub fn validate_cleanable_color(forensics: &ForensicReport) -> Result<(), MvfErr
         }
     }
 
-    if let Some(icc_cicp) = forensics.icc_cicp {
+    if let Some(icc_cicp) = structural.icc_cicp {
         if icc_cicp.is_hdr_transfer() {
             return Err(MvfError::UnsupportedHdrTransfer {
                 transfer: icc_cicp.transfer_characteristics,
@@ -279,43 +280,44 @@ pub fn validate_cleanable_color(forensics: &ForensicReport) -> Result<(), MvfErr
 /// Bakes RGB channels of a straight 8-bit RGBA buffer into canonical 8-bit sRGB while leaving the
 /// alpha channel strictly untouched.
 ///
-/// Guarantees a Zero-Drift Identity Path (completely bypassing `moxcms`) for untagged sRGB,
-/// canonical `sRGB`, canonical sRGB `cICP [1, 13, 0, 1]`, and canonical sRGB `gAMA`/`cHRM`.
+/// Returns `Ok(true)` when a color conversion transform was applied, or `Ok(false)` when the
+/// Zero-Drift Identity Path bypassed `moxcms` cleanly.
 pub fn bake_to_srgb_in_place(
     rgba: &mut [u8],
     stage0: &Stage0Result,
     input_was_cmyk: bool,
-) -> Result<(), MvfError> {
-    validate_cleanable_color(&stage0.forensics)?;
+) -> Result<bool, MvfError> {
+    validate_cleanable_color(&stage0.structural)?;
 
-    match stage0.forensics.color_authority {
+    match stage0.structural.color_authority {
         ColorAuthority::UntaggedSrgb | ColorAuthority::Srgb | ColorAuthority::Cicp => {
             // Strict byte-copy identity: zero float/LUT drift, moxcms completely bypassed.
-            Ok(())
+            Ok(false)
         }
         ColorAuthority::GamaChrm => {
             let gama_is_srgb = stage0
-                .forensics
+                .structural
                 .gama
                 .map_or(true, is_canonical_srgb_gama);
             let chrm_is_srgb = stage0
-                .forensics
+                .structural
                 .chrm
                 .map_or(true, is_canonical_srgb_chrm);
             if gama_is_srgb && chrm_is_srgb {
-                return Ok(());
+                return Ok(false);
             }
-            if let Some(gama) = stage0.forensics.gama {
+            if let Some(gama) = stage0.structural.gama {
                 if gama > 0 && !is_canonical_srgb_gama(gama) {
                     apply_gama_to_srgb_lut(rgba, gama);
+                    return Ok(true);
                 }
             }
-            Ok(())
+            Ok(false)
         }
         ColorAuthority::Iccp => {
             let icc = match stage0.icc_profile.as_deref() {
                 Some(bytes) => bytes,
-                None => return Ok(()),
+                None => return Ok(false),
             };
             let cs = icc_color_space(icc).ok_or_else(|| {
                 MvfError::ColorProfileError("invalid ICC profile header".to_string())
@@ -323,7 +325,7 @@ pub fn bake_to_srgb_in_place(
 
             // zune-jpeg already decoded CMYK JPEGs into 3-channel RGB; do not apply a 4-channel CMYK ICC.
             if &cs == b"CMYK" && input_was_cmyk {
-                return Ok(());
+                return Ok(false);
             }
 
             let src_profile = ColorProfile::new_from_slice(icc)
@@ -358,7 +360,7 @@ pub fn bake_to_srgb_in_place(
                     px[1] = rgb_in[1];
                     px[2] = rgb_in[2];
                 }
-                Ok(())
+                Ok(true)
             } else if &cs == b"GRAY" {
                 let transform = src_profile
                     .create_transform_8bit(
@@ -383,7 +385,7 @@ pub fn bake_to_srgb_in_place(
                     px[1] = rgb_in[1];
                     px[2] = rgb_in[2];
                 }
-                Ok(())
+                Ok(true)
             } else {
                 Err(MvfError::ColorProfileError(format!(
                     "unsupported ICC data color space '{}'",

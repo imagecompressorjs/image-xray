@@ -6,8 +6,9 @@ use miniz_oxide::{DataFormat, MZFlush, MZStatus};
 use crate::color;
 use crate::exif;
 use crate::types::{
-    ChrmInfo, CicpInfo, ColorAuthority, ForensicReport, ImageFormat, LimitsConfig, MvfError,
-    PhysInfo, TextChunkSummary,
+    ChrmInfo, CicpInfo, ColorAuthority, Finding, FindingSeverity, ImageFormat, LimitsConfig,
+    MetadataCategories, MvfError, PhysInfo, PreflightOptions, ResourceEstimate, StructuralReport,
+    TextChunkSummary,
 };
 
 pub const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
@@ -29,14 +30,75 @@ pub struct ColorChunkCounts {
 /// Full Stage 0 output passed internally to Module 2/3.
 #[derive(Debug, Clone)]
 pub struct Stage0Result {
-    pub forensics: ForensicReport,
+    pub structural: StructuralReport,
     pub icc_profile: Option<Vec<u8>>,
     pub raw_trns: Option<Vec<u8>>,
     pub is_adobe_ycck: bool,
     pub color_counts: ColorChunkCounts,
 }
 
-/// Validates image dimensions, total pixels, and aspect ratio strictly in integer math.
+/// Computes checked pixel, decoded RGB/RGBA, and conservative peak memory estimates from header
+/// dimensions and input byte length.
+pub fn compute_resource_estimate(
+    width: u32,
+    height: u32,
+    input_len: usize,
+    max_peak_limit: Option<u64>,
+) -> Result<ResourceEstimate, MvfError> {
+    let limit_for_err = max_peak_limit.unwrap_or(u64::MAX);
+    let pixel_count = (width as u64)
+        .checked_mul(height as u64)
+        .ok_or(MvfError::EstimatedMemoryExceeded {
+            estimated: u64::MAX,
+            limit: limit_for_err,
+        })?;
+    let decoded_rgb_bytes =
+        pixel_count
+            .checked_mul(3)
+            .ok_or(MvfError::EstimatedMemoryExceeded {
+                estimated: u64::MAX,
+                limit: limit_for_err,
+            })?;
+    let decoded_rgba_bytes =
+        pixel_count
+            .checked_mul(4)
+            .ok_or(MvfError::EstimatedMemoryExceeded {
+                estimated: u64::MAX,
+                limit: limit_for_err,
+            })?;
+    // Conservative upper bound: input buffer + decoded RGBA + scratch/ping-pong bleed + output.
+    let working_bytes =
+        decoded_rgba_bytes
+            .checked_mul(4)
+            .ok_or(MvfError::EstimatedMemoryExceeded {
+                estimated: u64::MAX,
+                limit: limit_for_err,
+            })?;
+    let estimated_peak_bytes = working_bytes
+        .checked_add(input_len as u64)
+        .ok_or(MvfError::EstimatedMemoryExceeded {
+            estimated: u64::MAX,
+            limit: limit_for_err,
+        })?;
+
+    if let Some(cap) = max_peak_limit {
+        if estimated_peak_bytes > cap {
+            return Err(MvfError::EstimatedMemoryExceeded {
+                estimated: estimated_peak_bytes,
+                limit: cap,
+            });
+        }
+    }
+
+    Ok(ResourceEstimate {
+        pixel_count,
+        decoded_rgb_bytes,
+        decoded_rgba_bytes,
+        estimated_peak_bytes,
+    })
+}
+
+/// Validates image dimensions, per-axis limits, total pixels, and aspect ratio strictly in integer math.
 pub fn validate_dimensions(width: u32, height: u32, limits: &LimitsConfig) -> Result<u64, MvfError> {
     if width == 0 || height == 0 {
         return Err(MvfError::CorruptContainer(
@@ -49,6 +111,24 @@ pub fn validate_dimensions(width: u32, height: u32, limits: &LimitsConfig) -> Re
             height,
             limit: limits.max_dim,
         });
+    }
+    if let Some(mw) = limits.max_width {
+        if width > mw {
+            return Err(MvfError::DimensionsExceeded {
+                width,
+                height,
+                limit: mw,
+            });
+        }
+    }
+    if let Some(mh) = limits.max_height {
+        if height > mh {
+            return Err(MvfError::DimensionsExceeded {
+                width,
+                height,
+                limit: mh,
+            });
+        }
     }
     let pixels = (width as u64)
         .checked_mul(height as u64)
@@ -91,7 +171,245 @@ pub fn oriented_dims(width: u32, height: u32, orientation: u8) -> (u32, u32) {
     }
 }
 
-/// Stage 0 entrypoint: identifies format and runs zero-alloc framing guards + forensics.
+#[inline]
+fn starts_with_ascii_ci(slice: &[u8], prefix_lower: &[u8]) -> bool {
+    if slice.len() < prefix_lower.len() {
+        return false;
+    }
+    slice[..prefix_lower.len()]
+        .iter()
+        .zip(prefix_lower.iter())
+        .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|w| w.iter().zip(needle_lower.iter()).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+}
+
+/// Sniffs common unsupported container formats from leading magic bytes without allocation.
+pub fn sniff_unsupported_format(input: &[u8]) -> &'static str {
+    if input.len() >= 12 && &input[0..4] == b"RIFF" && &input[8..12] == b"WEBP" {
+        return "webp";
+    }
+    if input.len() >= 6 && (&input[0..6] == b"GIF87a" || &input[0..6] == b"GIF89a") {
+        return "gif";
+    }
+    if input.len() >= 5 && &input[0..5] == b"%PDF-" {
+        return "pdf";
+    }
+    let head_len = input.len().min(512);
+    let mut head = &input[..head_len];
+    if head.len() >= 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF {
+        head = &head[3..];
+    }
+    while let Some(&first) = head.first() {
+        if matches!(first, b' ' | b'\t' | b'\r' | b'\n' | 0x0C) {
+            head = &head[1..];
+        } else {
+            break;
+        }
+    }
+    if starts_with_ascii_ci(head, b"<svg")
+        || (starts_with_ascii_ci(head, b"<?xml") && contains_ascii_ci(head, b"<svg"))
+    {
+        return "svg";
+    }
+    "unknown"
+}
+
+/// Checks whether caller-claimed MIME type or filename extension disagrees with actual sniffed format.
+pub fn check_format_mismatch(actual: ImageFormat, opts: &PreflightOptions) -> Option<Finding> {
+    let mut reasons: Vec<String> = Vec::new();
+
+    if let Some(ref raw_mime) = opts.expected_mime {
+        let base_mime = raw_mime
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !base_mime.is_empty() {
+            let expected_fmt = match base_mime.as_str() {
+                "image/png" | "image/apng" => Some(ImageFormat::Png),
+                "image/jpeg" | "image/jpg" | "image/pjpeg" => Some(ImageFormat::Jpeg),
+                _ => None,
+            };
+            if expected_fmt != Some(actual) {
+                reasons.push(format!("expected MIME '{}'", base_mime));
+            }
+        }
+    }
+
+    if let Some(ref raw_name) = opts.filename {
+        let basename = raw_name
+            .rsplit(|c| c == '/' || c == '\\')
+            .next()
+            .unwrap_or(raw_name.as_str())
+            .trim();
+        if let Some(dot_pos) = basename.rfind('.') {
+            if dot_pos > 0 && dot_pos + 1 < basename.len() {
+                let ext = basename[dot_pos + 1..].to_ascii_lowercase();
+                let expected_fmt = match ext.as_str() {
+                    "png" | "apng" => Some(ImageFormat::Png),
+                    "jpg" | "jpeg" | "jpe" | "jfif" => Some(ImageFormat::Jpeg),
+                    _ => None,
+                };
+                if expected_fmt != Some(actual) {
+                    reasons.push(format!("filename extension '.{}'", ext));
+                }
+            }
+        }
+    }
+
+    if reasons.is_empty() {
+        None
+    } else {
+        Some(Finding {
+            code: "FORMAT_MISMATCH".to_string(),
+            severity: FindingSeverity::Warn,
+            message: format!(
+                "Actual format '{}' disagrees with {}",
+                actual.as_str(),
+                reasons.join(" and ")
+            ),
+        })
+    }
+}
+
+/// Builds Stage 0 header-level findings using stable documented codes and severities.
+pub fn build_structural_findings(
+    structural: &StructuralReport,
+    opts: Option<&PreflightOptions>,
+) -> Vec<Finding> {
+    let mut findings = Vec::new();
+
+    if structural.has_hdr_cicp {
+        let active_cicp = structural
+            .cicp
+            .filter(|c| c.is_hdr_transfer())
+            .or_else(|| structural.icc_cicp.filter(|c| c.is_hdr_transfer()));
+        let msg = match active_cicp {
+            Some(c) => format!(
+                "HDR transfer function detected (cICP [{}, {}, {}, {}]); cleaners fail closed to prevent tone-map loss",
+                c.colour_primaries,
+                c.transfer_characteristics,
+                c.matrix_coefficients,
+                c.video_full_range_flag
+            ),
+            None => "HDR transfer function detected; cleaners fail closed to prevent tone-map loss"
+                .to_string(),
+        };
+        findings.push(Finding {
+            code: "UNSUPPORTED_HDR_TRANSFER".to_string(),
+            severity: FindingSeverity::Reject,
+            message: msg,
+        });
+    }
+
+    if let Some(pf) = opts {
+        if let Some(mismatch) = check_format_mismatch(structural.format, pf) {
+            findings.push(mismatch);
+        }
+    }
+
+    if structural.trailing_bytes > 0 {
+        findings.push(Finding {
+            code: "TRAILING_BYTES".to_string(),
+            severity: FindingSeverity::Warn,
+            message: format!(
+                "{} trailing bytes found after container end marker",
+                structural.trailing_bytes
+            ),
+        });
+    }
+
+    if !structural.color_conflicts.is_empty() {
+        findings.push(Finding {
+            code: "CONFLICTING_COLOR_CHUNKS".to_string(),
+            severity: FindingSeverity::Warn,
+            message: format!(
+                "{} specification-level color chunk conflict(s) detected",
+                structural.color_conflicts.len()
+            ),
+        });
+    }
+
+    if structural.has_apng {
+        findings.push(Finding {
+            code: "APNG_DETECTED".to_string(),
+            severity: FindingSeverity::Warn,
+            message: "Animated PNG (APNG) chunks detected; only the static base frame is processed"
+                .to_string(),
+        });
+    }
+
+    if structural.has_mpf {
+        findings.push(Finding {
+            code: "JPEG_MPF_DETECTED".to_string(),
+            severity: FindingSeverity::Warn,
+            message: "JPEG APP2 Multi-Picture Format (MPF) segment detected".to_string(),
+        });
+    }
+
+    if structural.exif_orientation != 1 {
+        findings.push(Finding {
+            code: "EXIF_ORIENTATION".to_string(),
+            severity: FindingSeverity::Info,
+            message: format!(
+                "EXIF Orientation {} ({}x{} raw -> {}x{} upright)",
+                structural.exif_orientation,
+                structural.raw_width,
+                structural.raw_height,
+                structural.width,
+                structural.height
+            ),
+        });
+    }
+
+    if structural.has_non_srgb_icc {
+        findings.push(Finding {
+            code: "NON_SRGB_ICC".to_string(),
+            severity: FindingSeverity::Info,
+            message: format!(
+                "Non-sRGB ICC profile detected ({} bytes); will be baked to sRGB on clean",
+                structural.icc_profile_bytes
+            ),
+        });
+    }
+
+    if structural.metadata.has_privacy_metadata() {
+        let mut present: Vec<&'static str> = Vec::new();
+        if structural.metadata.exif {
+            present.push("exif");
+        }
+        if structural.metadata.gps {
+            present.push("gps");
+        }
+        if structural.metadata.text_chunks {
+            present.push("text_chunks");
+        }
+        if structural.metadata.xmp_or_iptc {
+            present.push("xmp_or_iptc");
+        }
+        if structural.metadata.embedded_thumbnail {
+            present.push("embedded_thumbnail");
+        }
+        findings.push(Finding {
+            code: "PRIVACY_METADATA_PRESENT".to_string(),
+            severity: FindingSeverity::Info,
+            message: format!("Metadata categories present: {}", present.join(", ")),
+        });
+    }
+
+    findings
+}
+
+/// Stage 0 entrypoint: identifies format and runs zero-decode framing guards and header forensics.
 pub fn scan_container(input: &[u8], limits: &LimitsConfig) -> Result<Stage0Result, MvfError> {
     if input.len() > limits.max_file_bytes {
         return Err(MvfError::FileTooLarge {
@@ -99,25 +417,25 @@ pub fn scan_container(input: &[u8], limits: &LimitsConfig) -> Result<Stage0Resul
             limit: limits.max_file_bytes,
         });
     }
-    if input.len() < 4 {
-        return Err(MvfError::UnsupportedFormat);
-    }
 
     let mut result = if input.len() >= 8 && input[0..8] == PNG_SIGNATURE {
         scan_png(input, limits)?
-    } else if input[0] == 0xFF && input[1] == 0xD8 {
+    } else if input.len() >= 2 && input[0] == 0xFF && input[1] == 0xD8 {
         scan_jpeg(input, limits)?
     } else {
-        return Err(MvfError::UnsupportedFormat);
+        let detected = sniff_unsupported_format(input);
+        return Err(MvfError::UnsupportedFormat {
+            detected: detected.to_string(),
+        });
     };
 
     let (ow, oh) = oriented_dims(
-        result.forensics.raw_width,
-        result.forensics.raw_height,
-        result.forensics.exif_orientation,
+        result.structural.raw_width,
+        result.structural.raw_height,
+        result.structural.exif_orientation,
     );
-    result.forensics.oriented_width = ow;
-    result.forensics.oriented_height = oh;
+    result.structural.width = ow;
+    result.structural.height = oh;
 
     color::populate_color_forensics(&mut result);
     Ok(result)
@@ -240,6 +558,12 @@ fn scan_png(input: &[u8], limits: &LimitsConfig) -> Result<Stage0Result, MvfErro
     let mut bit_depth: u8 = 0;
     let mut color_type: u8 = 0;
     let mut expected_raw_bytes: u64 = 0;
+    let mut resources = ResourceEstimate {
+        pixel_count: 0,
+        decoded_rgb_bytes: 0,
+        decoded_rgba_bytes: 0,
+        estimated_peak_bytes: 0,
+    };
 
     let mut idat_chunk_count: usize = 0;
     let mut total_idat_bytes: usize = 0;
@@ -248,6 +572,9 @@ fn scan_png(input: &[u8], limits: &LimitsConfig) -> Result<Stage0Result, MvfErro
     let mut has_plte = false;
     let mut has_trns = false;
     let mut has_exif = false;
+    let mut has_gps = false;
+    let mut has_embedded_thumbnail = false;
+    let mut has_xmp_or_iptc = false;
     let mut exif_orientation: u8 = 1;
 
     let mut cicp: Option<CicpInfo> = None;
@@ -373,6 +700,12 @@ fn scan_png(input: &[u8], limits: &LimitsConfig) -> Result<Stage0Result, MvfErro
                 }
 
                 validate_dimensions(width, height, limits)?;
+                resources = compute_resource_estimate(
+                    width,
+                    height,
+                    input.len(),
+                    limits.max_estimated_peak_bytes,
+                )?;
                 expected_raw_bytes =
                     compute_expected_png_raw_bytes(width, height, color_type, bit_depth, interlace)?;
                 saw_ihdr = true;
@@ -453,7 +786,9 @@ fn scan_png(input: &[u8], limits: &LimitsConfig) -> Result<Stage0Result, MvfErro
                 let nul_pos = payload
                     .iter()
                     .position(|&b| b == 0)
-                    .ok_or_else(|| MvfError::CorruptContainer("iCCP missing NUL separator".to_string()))?;
+                    .ok_or_else(|| {
+                        MvfError::CorruptContainer("iCCP missing NUL separator".to_string())
+                    })?;
                 if nul_pos == 0 || nul_pos > 79 || nul_pos + 2 > payload.len() {
                     return Err(MvfError::CorruptContainer(
                         "invalid iCCP header".to_string(),
@@ -531,11 +866,13 @@ fn scan_png(input: &[u8], limits: &LimitsConfig) -> Result<Stage0Result, MvfErro
             }
             b"eXIf" => {
                 // PNG eXIf starts directly at byte 0 with II/MM TIFF header (NO Exif\0\0 prefix).
-                let orient = exif::parse_tiff_orientation(payload)?;
+                let summary = exif::parse_tiff_summary(payload)?;
                 if !has_exif {
-                    exif_orientation = orient;
+                    exif_orientation = summary.orientation;
                     has_exif = true;
                 }
+                has_gps |= summary.has_gps_ifd;
+                has_embedded_thumbnail |= summary.has_embedded_thumbnail;
             }
             b"pHYs" => {
                 if length == 9 {
@@ -564,9 +901,14 @@ fn scan_png(input: &[u8], limits: &LimitsConfig) -> Result<Stage0Result, MvfErro
                 text_summary.ztxt_bytes = text_summary.ztxt_bytes.saturating_add(length);
             }
             b"iTXt" => {
-                // Record compressed/raw size WITHOUT inflating.
+                // Record compressed/raw size and check uncompressed keyword prefix WITHOUT inflating.
                 text_summary.itxt_chunks = text_summary.itxt_chunks.saturating_add(1);
                 text_summary.itxt_bytes = text_summary.itxt_bytes.saturating_add(length);
+                if let Some(nul_pos) = payload.iter().position(|&b| b == 0) {
+                    if &payload[..nul_pos] == b"XML:com.adobe.xmp" {
+                        has_xmp_or_iptc = true;
+                    }
+                }
             }
             b"IEND" => {
                 if length != 0 {
@@ -652,48 +994,62 @@ fn scan_png(input: &[u8], limits: &LimitsConfig) -> Result<Stage0Result, MvfErro
 
     let trailing_bytes = input.len().saturating_sub(iend_end_offset);
     let icc_profile_bytes = icc_profile.as_ref().map_or(0, Vec::len);
+    let has_iccp = icc_profile.is_some();
 
-    let forensics = ForensicReport {
+    let metadata = MetadataCategories {
+        exif: has_exif,
+        gps: has_gps,
+        icc_profile: has_iccp,
+        text_chunks: text_summary.has_any(),
+        xmp_or_iptc: has_xmp_or_iptc,
+        embedded_thumbnail: has_embedded_thumbnail,
+        apng: is_apng,
+        mpf: false,
+        trailing_bytes: trailing_bytes > 0,
+    };
+
+    let structural = StructuralReport {
         format: ImageFormat::Png,
+        width,
+        height,
         raw_width: width,
         raw_height: height,
-        oriented_width: width,
-        oriented_height: height,
         file_bytes: input.len(),
         clean_container_bytes: iend_end_offset,
         trailing_bytes,
+        bit_depth: Some(bit_depth),
+        color_type: Some(color_type),
         chunk_count,
         ancillary_chunk_count,
         idat_chunk_count,
         total_idat_bytes,
         jpeg_sos_count: 0,
-        is_apng,
-        has_plte,
-        has_trns,
-        is_indexed_plte_trns: color_type == 3 && has_plte && has_trns,
-        has_jpeg_mpf: false,
-        has_exif,
         exif_orientation,
+        has_apng: is_apng,
+        has_mpf: false,
+        has_plte,
+        has_plte_trns: color_type == 3 && has_plte && has_trns,
+        has_trns,
         cicp,
         icc_cicp: None,
-        has_icc_profile: icc_profile.is_some(),
+        has_iccp,
         icc_profile_bytes,
-        icc_is_non_srgb: false,
-        has_srgb_chunk,
+        has_srgb: has_srgb_chunk,
         srgb_rendering_intent,
         gama,
         chrm,
-        valid_phys,
-        text_summary,
+        has_non_srgb_icc: false,
+        has_hdr_cicp: false,
         color_authority: ColorAuthority::UntaggedSrgb,
         color_conflicts: Vec::new(),
-        has_hdr_cicp: false,
-        png_color_type: Some(color_type),
-        png_bit_depth: Some(bit_depth),
+        phys: valid_phys,
+        text_summary,
+        metadata,
+        resources,
     };
 
     Ok(Stage0Result {
-        forensics,
+        structural,
         icc_profile,
         raw_trns,
         is_adobe_ycck: false,
@@ -712,11 +1068,22 @@ fn scan_jpeg(input: &[u8], limits: &LimitsConfig) -> Result<Stage0Result, MvfErr
 
     let mut width: u32 = 0;
     let mut height: u32 = 0;
+    let mut sof_precision: Option<u8> = None;
     let mut pixels: u64 = 0;
     let mut sof_components: u8 = 0;
     let mut sos_count: usize = 0;
+    let mut resources = ResourceEstimate {
+        pixel_count: 0,
+        decoded_rgb_bytes: 0,
+        decoded_rgba_bytes: 0,
+        estimated_peak_bytes: 0,
+    };
 
     let mut has_exif = false;
+    let mut has_gps = false;
+    let mut has_embedded_thumbnail = false;
+    let mut has_xmp_or_iptc = false;
+    let mut has_jpeg_com = false;
     let mut exif_orientation: u8 = 1;
     let mut has_jpeg_mpf = false;
     let mut adobe_transform: Option<u8> = None;
@@ -811,10 +1178,17 @@ fn scan_jpeg(input: &[u8], limits: &LimitsConfig) -> Result<Stage0Result, MvfErr
                         "truncated JPEG SOF segment".to_string(),
                     ));
                 }
+                sof_precision = Some(payload[0]);
                 height = u16::from_be_bytes([payload[1], payload[2]]) as u32;
                 width = u16::from_be_bytes([payload[3], payload[4]]) as u32;
                 sof_components = payload[5];
                 pixels = validate_dimensions(width, height, limits)?;
+                resources = compute_resource_estimate(
+                    width,
+                    height,
+                    input.len(),
+                    limits.max_estimated_peak_bytes,
+                )?;
                 saw_sof = true;
             }
             // Fail closed on lossless, differential, and arithmetic-coded SOF markers.
@@ -864,7 +1238,24 @@ fn scan_jpeg(input: &[u8], limits: &LimitsConfig) -> Result<Stage0Result, MvfErr
                     break;
                 }
             }
-            // APP1: EXIF (Exif\0\0 + TIFF) or XMP.
+            // APP0: JFIF\0 header with optional embedded thumbnail dimensions (bytes 12 and 13).
+            0xE0 => {
+                ancillary_chunk_count = ancillary_chunk_count.saturating_add(1);
+                if ancillary_chunk_count > limits.max_ancillary_chunks {
+                    return Err(MvfError::AncillaryChunkLimitExceeded {
+                        count: ancillary_chunk_count,
+                        limit: limits.max_ancillary_chunks,
+                    });
+                }
+                if payload.len() >= 14
+                    && payload.starts_with(b"JFIF\0")
+                    && payload[12] > 0
+                    && payload[13] > 0
+                {
+                    has_embedded_thumbnail = true;
+                }
+            }
+            // APP1: EXIF (Exif\0\0 + TIFF) or XMP (http://ns.adobe.com/xap/1.0/\0).
             0xE1 => {
                 ancillary_chunk_count = ancillary_chunk_count.saturating_add(1);
                 if ancillary_chunk_count > limits.max_ancillary_chunks {
@@ -873,11 +1264,15 @@ fn scan_jpeg(input: &[u8], limits: &LimitsConfig) -> Result<Stage0Result, MvfErr
                         limit: limits.max_ancillary_chunks,
                     });
                 }
-                if let Some(orient) = exif::parse_jpeg_app1_orientation(payload)? {
+                if let Some(summary) = exif::parse_jpeg_app1_summary(payload)? {
                     if !has_exif {
-                        exif_orientation = orient;
+                        exif_orientation = summary.orientation;
                         has_exif = true;
                     }
+                    has_gps |= summary.has_gps_ifd;
+                    has_embedded_thumbnail |= summary.has_embedded_thumbnail;
+                } else if payload.starts_with(b"http://ns.adobe.com/xap/1.0/\0") {
+                    has_xmp_or_iptc = true;
                 }
             }
             // APP2: MPF\0 multi-picture or ICC_PROFILE\0 segments.
@@ -907,6 +1302,19 @@ fn scan_jpeg(input: &[u8], limits: &LimitsConfig) -> Result<Stage0Result, MvfErr
                     }
                 }
             }
+            // APP13: Photoshop 3.0\0 (IPTC / IRB metadata).
+            0xED => {
+                ancillary_chunk_count = ancillary_chunk_count.saturating_add(1);
+                if ancillary_chunk_count > limits.max_ancillary_chunks {
+                    return Err(MvfError::AncillaryChunkLimitExceeded {
+                        count: ancillary_chunk_count,
+                        limit: limits.max_ancillary_chunks,
+                    });
+                }
+                if payload.starts_with(b"Photoshop 3.0\0") {
+                    has_xmp_or_iptc = true;
+                }
+            }
             // APP14 Adobe marker (color transform flag at byte 11: 0=RGB/CMYK, 1=YCbCr, 2=YCCK).
             0xEE => {
                 ancillary_chunk_count = ancillary_chunk_count.saturating_add(1);
@@ -920,8 +1328,19 @@ fn scan_jpeg(input: &[u8], limits: &LimitsConfig) -> Result<Stage0Result, MvfErr
                     adobe_transform = Some(payload[11]);
                 }
             }
-            // Other APPn and COM segments.
-            0xE0..=0xEF | 0xFE => {
+            // COM (JPEG comment segment).
+            0xFE => {
+                ancillary_chunk_count = ancillary_chunk_count.saturating_add(1);
+                if ancillary_chunk_count > limits.max_ancillary_chunks {
+                    return Err(MvfError::AncillaryChunkLimitExceeded {
+                        count: ancillary_chunk_count,
+                        limit: limits.max_ancillary_chunks,
+                    });
+                }
+                has_jpeg_com = true;
+            }
+            // Other APPn segments.
+            0xE3..=0xEC | 0xEF => {
                 ancillary_chunk_count = ancillary_chunk_count.saturating_add(1);
                 if ancillary_chunk_count > limits.max_ancillary_chunks {
                     return Err(MvfError::AncillaryChunkLimitExceeded {
@@ -942,55 +1361,69 @@ fn scan_jpeg(input: &[u8], limits: &LimitsConfig) -> Result<Stage0Result, MvfErr
 
     let icc_profile = reassemble_jpeg_icc(&mut icc_chunks, limits.max_iccp_decompressed)?;
     let icc_profile_bytes = icc_profile.as_ref().map_or(0, Vec::len);
+    let has_iccp = icc_profile.is_some();
     let trailing_bytes = input.len().saturating_sub(eoi_end_offset);
     let is_adobe_ycck = sof_components == 4 && adobe_transform == Some(2);
 
     let mut color_counts = ColorChunkCounts::default();
-    if icc_profile.is_some() {
+    if has_iccp {
         color_counts.iccp = 1;
     }
 
-    let forensics = ForensicReport {
+    let metadata = MetadataCategories {
+        exif: has_exif,
+        gps: has_gps,
+        icc_profile: has_iccp,
+        text_chunks: has_jpeg_com,
+        xmp_or_iptc: has_xmp_or_iptc,
+        embedded_thumbnail: has_embedded_thumbnail,
+        apng: false,
+        mpf: has_jpeg_mpf,
+        trailing_bytes: trailing_bytes > 0,
+    };
+
+    let structural = StructuralReport {
         format: ImageFormat::Jpeg,
+        width,
+        height,
         raw_width: width,
         raw_height: height,
-        oriented_width: width,
-        oriented_height: height,
         file_bytes: input.len(),
         clean_container_bytes: eoi_end_offset,
         trailing_bytes,
+        bit_depth: sof_precision,
+        color_type: None,
         chunk_count: marker_count,
         ancillary_chunk_count,
         idat_chunk_count: 0,
         total_idat_bytes: 0,
         jpeg_sos_count: sos_count,
-        is_apng: false,
-        has_plte: false,
-        has_trns: false,
-        is_indexed_plte_trns: false,
-        has_jpeg_mpf,
-        has_exif,
         exif_orientation,
+        has_apng: false,
+        has_mpf: has_jpeg_mpf,
+        has_plte: false,
+        has_plte_trns: false,
+        has_trns: false,
         cicp: None,
         icc_cicp: None,
-        has_icc_profile: icc_profile.is_some(),
+        has_iccp,
         icc_profile_bytes,
-        icc_is_non_srgb: false,
-        has_srgb_chunk: false,
+        has_srgb: false,
         srgb_rendering_intent: None,
         gama: None,
         chrm: None,
-        valid_phys: None,
-        text_summary: TextChunkSummary::default(),
+        has_non_srgb_icc: false,
+        has_hdr_cicp: false,
         color_authority: ColorAuthority::UntaggedSrgb,
         color_conflicts: Vec::new(),
-        has_hdr_cicp: false,
-        png_color_type: None,
-        png_bit_depth: None,
+        phys: None,
+        text_summary: TextChunkSummary::default(),
+        metadata,
+        resources,
     };
 
     Ok(Stage0Result {
-        forensics,
+        structural,
         icc_profile,
         raw_trns: None,
         is_adobe_ycck,

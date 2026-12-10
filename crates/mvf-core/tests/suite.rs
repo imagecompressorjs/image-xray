@@ -1,6 +1,7 @@
 use mvf_core::{
-    ai_safe_export, decode, design_clean, exif, inspect, stage0, synthetic, AiSafeOptions,
-    ColorConflict, InspectOptions, LimitsConfig, MvfError,
+    ai_safe_export, clean_raw_pixels, decode, design_clean, exif, inspect, preflight, stage0,
+    synthetic, AiSafeOptions, CleanMode, ColorConflict, FindingSeverity, ImageFormat,
+    InspectOptions, LimitsConfig, MvfError, PreflightOptions, RawCleanOptions, SCHEMA_VERSION,
 };
 
 /// Helper: decodes a canonical PNG produced by `mvf-core` directly back into straight RGBA.
@@ -43,24 +44,37 @@ fn test_trailing_bytes_png_and_jpeg_detection_and_stripping() {
     // PNG trailing bytes
     let png = synthetic::png_trailing_bytes();
     let rep = inspect(&png, &limits, &InspectOptions::default()).unwrap();
-    assert_eq!(rep.forensics.trailing_bytes, 256);
+    assert_eq!(rep.schema_version, SCHEMA_VERSION);
+    assert_eq!(rep.structural.trailing_bytes, 256);
+    assert!(rep.structural.metadata.trailing_bytes);
+    assert!(rep
+        .findings
+        .iter()
+        .any(|f| f.code == "TRAILING_BYTES" && f.severity == FindingSeverity::Warn));
 
     let dc = design_clean(&png, &limits).unwrap();
+    assert!(dc
+        .report
+        .sanitization
+        .as_ref()
+        .unwrap()
+        .removed_categories
+        .contains(&"trailing_bytes".to_string()));
     let dc_rep = inspect(&dc.png_bytes, &limits, &InspectOptions::default()).unwrap();
-    assert_eq!(dc_rep.forensics.trailing_bytes, 0);
+    assert_eq!(dc_rep.structural.trailing_bytes, 0);
 
     let ai = ai_safe_export(&png, &limits, &AiSafeOptions::default()).unwrap();
     let ai_rep = inspect(&ai.png_bytes, &limits, &InspectOptions::default()).unwrap();
-    assert_eq!(ai_rep.forensics.trailing_bytes, 0);
+    assert_eq!(ai_rep.structural.trailing_bytes, 0);
 
     // JPEG trailing bytes
     let jpg = synthetic::jpeg_trailing_bytes();
     let jrep = inspect(&jpg, &limits, &InspectOptions::default()).unwrap();
-    assert_eq!(jrep.forensics.trailing_bytes, 256);
+    assert_eq!(jrep.structural.trailing_bytes, 256);
 
     let jdc = design_clean(&jpg, &limits).unwrap();
     let jdc_rep = inspect(&jdc.png_bytes, &limits, &InspectOptions::default()).unwrap();
-    assert_eq!(jdc_rep.forensics.trailing_bytes, 0);
+    assert_eq!(jdc_rep.structural.trailing_bytes, 0);
 }
 
 #[test]
@@ -73,20 +87,32 @@ fn test_plte_trns_and_rgb_trns_hidden_alpha_zero_detection_and_scrub() {
     // 1. Color Type 3: PLTE + tRNS
     let plte_png = synthetic::png_plte_trns_hidden_rgb();
     let rep = inspect(&plte_png, &limits, &opts).unwrap();
-    assert!(rep.forensics.is_indexed_plte_trns);
-    assert_eq!(rep.xray.zero_alpha_pixel_count, 15);
-    assert_eq!(rep.xray.zero_alpha_non_uniform_rgb_count, 15);
-    assert!((rep.xray.zero_alpha_non_uniform_rgb_pct - 100.0).abs() < 1e-6);
+    assert!(rep.structural.has_plte_trns);
+    let px = rep.pixel_inspection.as_ref().unwrap();
+    assert_eq!(px.zero_alpha_pixel_count, 15);
+    assert_eq!(px.zero_alpha_non_uniform_rgb_count, 15);
+    assert!((px.zero_alpha_non_uniform_rgb_pct - 100.0).abs() < 1e-6);
+    assert!(rep
+        .findings
+        .iter()
+        .any(|f| f.code == "HIDDEN_ALPHA_RGB" && f.severity == FindingSeverity::Warn));
     // Raw RGB X-Ray buffer must expose the hidden palette RGB (250, 12, 99) at pixel (3, 3)
-    let raw = &rep.xray.buffers.as_ref().unwrap().raw_rgb_alpha_stripped;
+    let raw = &px.buffers.as_ref().unwrap().raw_rgb_alpha_stripped;
     let far_off = (3 * 4 + 3) * 3;
     assert_eq!(&raw[far_off..far_off + 3], &[250, 12, 99]);
 
     // design_clean must convert to canonical Color Type 6 RGBA and scrub distance>=3 pixel (3,3) to (0,0,0,0)
     let cleaned = design_clean(&plte_png, &limits).unwrap();
     assert!(cleaned.has_alpha);
+    assert!(cleaned
+        .report
+        .sanitization
+        .as_ref()
+        .unwrap()
+        .removed_categories
+        .contains(&"hidden_alpha_rgb".to_string()));
     let cleaned_rep = inspect(&cleaned.png_bytes, &limits, &InspectOptions::default()).unwrap();
-    assert_eq!(cleaned_rep.forensics.png_color_type, Some(6));
+    assert_eq!(cleaned_rep.structural.color_type, Some(6));
     let (rgba, _, _) = decode_clean_rgba(&cleaned.png_bytes);
     let far_rgba = (3 * 4 + 3) * 4;
     assert_eq!(&rgba[far_rgba..far_rgba + 4], &[0, 0, 0, 0]);
@@ -97,11 +123,12 @@ fn test_plte_trns_and_rgb_trns_hidden_alpha_zero_detection_and_scrub() {
     // 2. Color Type 2: RGB + single-key tRNS
     let rgb_trns_png = synthetic::png_rgb_trns_hidden_rgb();
     let rep2 = inspect(&rgb_trns_png, &limits, &opts).unwrap();
-    assert!(rep2.forensics.has_trns);
-    assert!(!rep2.forensics.is_indexed_plte_trns);
-    assert_eq!(rep2.xray.zero_alpha_pixel_count, 15);
-    assert_eq!(rep2.xray.zero_alpha_non_uniform_rgb_count, 15);
-    let raw2 = &rep2.xray.buffers.as_ref().unwrap().raw_rgb_alpha_stripped;
+    assert!(rep2.structural.has_trns);
+    assert!(!rep2.structural.has_plte_trns);
+    let px2 = rep2.pixel_inspection.as_ref().unwrap();
+    assert_eq!(px2.zero_alpha_pixel_count, 15);
+    assert_eq!(px2.zero_alpha_non_uniform_rgb_count, 15);
+    let raw2 = &px2.buffers.as_ref().unwrap().raw_rgb_alpha_stripped;
     assert_eq!(&raw2[far_off..far_off + 3], &[17, 222, 88]);
 
     let cleaned2 = design_clean(&rgb_trns_png, &limits).unwrap();
@@ -112,10 +139,11 @@ fn test_plte_trns_and_rgb_trns_hidden_alpha_zero_detection_and_scrub() {
     // 3. Color Type 0: Grayscale 8-bit + 2-byte BE single-key tRNS
     let gray_trns_png = synthetic::png_gray_trns_hidden();
     let rep3 = inspect(&gray_trns_png, &limits, &opts).unwrap();
-    assert!(rep3.forensics.has_trns);
-    assert_eq!(rep3.xray.zero_alpha_pixel_count, 15);
-    assert_eq!(rep3.xray.zero_alpha_non_uniform_rgb_count, 15);
-    let raw3 = &rep3.xray.buffers.as_ref().unwrap().raw_rgb_alpha_stripped;
+    assert!(rep3.structural.has_trns);
+    let px3 = rep3.pixel_inspection.as_ref().unwrap();
+    assert_eq!(px3.zero_alpha_pixel_count, 15);
+    assert_eq!(px3.zero_alpha_non_uniform_rgb_count, 15);
+    let raw3 = &px3.buffers.as_ref().unwrap().raw_rgb_alpha_stripped;
     assert_eq!(&raw3[far_off..far_off + 3], &[128, 128, 128]);
 
     let cleaned3 = design_clean(&gray_trns_png, &limits).unwrap();
@@ -162,8 +190,12 @@ fn test_hdr_cicp_pq_and_hlg_inspect_succeeds_cleaners_fail_closed() {
     // PQ (transfer = 16)
     let pq = synthetic::png_cicp_hdr_pq();
     let rep_pq = inspect(&pq, &limits, &InspectOptions::default()).unwrap();
-    assert!(rep_pq.forensics.has_hdr_cicp);
-    assert_eq!(rep_pq.forensics.cicp.unwrap().transfer_characteristics, 16);
+    assert!(rep_pq.structural.has_hdr_cicp);
+    assert_eq!(rep_pq.structural.cicp.unwrap().transfer_characteristics, 16);
+    assert!(rep_pq
+        .findings
+        .iter()
+        .any(|f| f.code == "UNSUPPORTED_HDR_TRANSFER" && f.severity == FindingSeverity::Reject));
     assert_eq!(
         design_clean(&pq, &limits).unwrap_err(),
         MvfError::UnsupportedHdrTransfer { transfer: 16 }
@@ -172,12 +204,16 @@ fn test_hdr_cicp_pq_and_hlg_inspect_succeeds_cleaners_fail_closed() {
         ai_safe_export(&pq, &limits, &AiSafeOptions::default()).unwrap_err(),
         MvfError::UnsupportedHdrTransfer { transfer: 16 }
     );
+    assert_eq!(
+        clean_raw_pixels(&pq, &limits, &RawCleanOptions::default()).unwrap_err(),
+        MvfError::UnsupportedHdrTransfer { transfer: 16 }
+    );
 
     // HLG (transfer = 18)
     let hlg = synthetic::png_cicp_hdr_hlg();
     let rep_hlg = inspect(&hlg, &limits, &InspectOptions::default()).unwrap();
-    assert!(rep_hlg.forensics.has_hdr_cicp);
-    assert_eq!(rep_hlg.forensics.cicp.unwrap().transfer_characteristics, 18);
+    assert!(rep_hlg.structural.has_hdr_cicp);
+    assert_eq!(rep_hlg.structural.cicp.unwrap().transfer_characteristics, 18);
     assert_eq!(
         design_clean(&hlg, &limits).unwrap_err(),
         MvfError::UnsupportedHdrTransfer { transfer: 18 }
@@ -186,13 +222,17 @@ fn test_hdr_cicp_pq_and_hlg_inspect_succeeds_cleaners_fail_closed() {
         ai_safe_export(&hlg, &limits, &AiSafeOptions::default()).unwrap_err(),
         MvfError::UnsupportedHdrTransfer { transfer: 18 }
     );
+    assert_eq!(
+        clean_raw_pixels(&hlg, &limits, &RawCleanOptions::default()).unwrap_err(),
+        MvfError::UnsupportedHdrTransfer { transfer: 18 }
+    );
 
     // Embedded ICC v4 cicp tag with PQ (transfer = 16)
     let icc_pq = synthetic::png_icc_with_hdr_cicp();
     let rep_icc_pq = inspect(&icc_pq, &limits, &InspectOptions::default()).unwrap();
-    assert!(rep_icc_pq.forensics.has_hdr_cicp);
+    assert!(rep_icc_pq.structural.has_hdr_cicp);
     assert_eq!(
-        rep_icc_pq.forensics.icc_cicp.unwrap().transfer_characteristics,
+        rep_icc_pq.structural.icc_cicp.unwrap().transfer_characteristics,
         16
     );
     assert_eq!(
@@ -209,24 +249,28 @@ fn test_factual_color_conflicts_vs_benign_srgb_fallback() {
     let benign = synthetic::png_benign_srgb_gama();
     let rep_benign = inspect(&benign, &limits, &InspectOptions::default()).unwrap();
     assert!(
-        rep_benign.forensics.color_conflicts.is_empty(),
+        rep_benign.structural.color_conflicts.is_empty(),
         "benign sRGB fallback must not be flagged: {:?}",
-        rep_benign.forensics.color_conflicts
+        rep_benign.structural.color_conflicts
     );
 
     // iCCP + sRGB -> MUST flag IccpWithSrgb
     let iccp_srgb = synthetic::png_conflict_iccp_srgb();
     let rep_iccp_srgb = inspect(&iccp_srgb, &limits, &InspectOptions::default()).unwrap();
     assert!(rep_iccp_srgb
-        .forensics
+        .structural
         .color_conflicts
         .contains(&ColorConflict::IccpWithSrgb));
+    assert!(rep_iccp_srgb
+        .findings
+        .iter()
+        .any(|f| f.code == "CONFLICTING_COLOR_CHUNKS" && f.severity == FindingSeverity::Warn));
 
     // sRGB + gAMA 100000 -> MUST flag SrgbWithNonCanonicalGama
     let bad_gama = synthetic::png_conflict_srgb_bad_gama();
     let rep_bad_gama = inspect(&bad_gama, &limits, &InspectOptions::default()).unwrap();
     assert!(rep_bad_gama
-        .forensics
+        .structural
         .color_conflicts
         .contains(&ColorConflict::SrgbWithNonCanonicalGama { gama: 100_000 }));
 }
@@ -252,20 +296,26 @@ fn test_cycle_safe_exif_rejection_jpeg_and_png_plus_embedded_thumb_eoi() {
     // Valid JPEG with Orientation = 6 AND an embedded thumbnail FF D9 inside APP1
     let jpg_orient6 = synthetic::jpeg_exif_orientation_6_with_thumb_eoi();
     let rep = inspect(&jpg_orient6, &limits, &InspectOptions::default()).unwrap();
-    assert_eq!(rep.forensics.raw_width, 16);
-    assert_eq!(rep.forensics.raw_height, 8);
-    assert_eq!(rep.forensics.exif_orientation, 6);
-    assert_eq!(rep.forensics.oriented_width, 8);
-    assert_eq!(rep.forensics.oriented_height, 16);
-    assert_eq!(rep.forensics.trailing_bytes, 0);
+    assert_eq!(rep.structural.raw_width, 16);
+    assert_eq!(rep.structural.raw_height, 8);
+    assert_eq!(rep.structural.exif_orientation, 6);
+    assert_eq!(rep.structural.width, 8);
+    assert_eq!(rep.structural.height, 16);
+    assert_eq!(rep.structural.trailing_bytes, 0);
+    assert!(rep
+        .findings
+        .iter()
+        .any(|f| f.code == "EXIF_ORIENTATION" && f.severity == FindingSeverity::Info));
 
     let dc = design_clean(&jpg_orient6, &limits).unwrap();
     assert_eq!((dc.width, dc.height), (8, 16));
+    assert!(dc.report.sanitization.as_ref().unwrap().exif_applied);
 
     // Valid PNG eXIf Orientation = 6 (6x4 -> 4x6)
     let png_orient6 = synthetic::png_exif_orientation_6();
     let dc_png = design_clean(&png_orient6, &limits).unwrap();
     assert_eq!((dc_png.width, dc_png.height), (4, 6));
+    assert!(dc_png.report.sanitization.as_ref().unwrap().exif_applied);
 }
 
 #[test]
@@ -280,44 +330,54 @@ fn test_adversarial_stage0_guards_progressive_idat_flood_pixel_and_inflate_bombs
     };
     let sample_png = synthetic::png_benign_srgb_gama();
     assert!(sample_png.len() > tiny_limits.max_file_bytes);
+    let file_err = inspect(&sample_png, &tiny_limits, &InspectOptions::default()).unwrap_err();
     assert_eq!(
-        inspect(&sample_png, &tiny_limits, &InspectOptions::default()).unwrap_err(),
+        file_err,
         MvfError::FileTooLarge {
             size: sample_png.len(),
             limit: 64,
         }
     );
+    assert_eq!(file_err.code(), "FILE_TOO_LARGE");
 
     // 100-scan progressive JPEG
     let prog = synthetic::jpeg_100_scans_progressive();
+    let prog_err = inspect(&prog, &limits, &InspectOptions::default()).unwrap_err();
     assert!(matches!(
-        inspect(&prog, &limits, &InspectOptions::default()),
-        Err(MvfError::ProgressiveScanLimitExceeded { .. })
+        prog_err,
+        MvfError::ProgressiveScanLimitExceeded { .. }
     ));
+    assert_eq!(prog_err.code(), "PROGRESSIVE_SCAN_LIMIT");
 
     // 1-byte IDAT chunk flood (>16 chunks, <1024 B/chunk)
     let flood = synthetic::png_idat_1byte_flood();
-    assert!(matches!(
-        inspect(&flood, &limits, &InspectOptions::default()),
-        Err(MvfError::IdatFlood { .. })
-    ));
+    let flood_err = inspect(&flood, &limits, &InspectOptions::default()).unwrap_err();
+    assert!(matches!(flood_err, MvfError::IdatFlood { .. }));
+    assert_eq!(flood_err.code(), "IDAT_FLOOD");
 
     // Pixel bomb header (5000x5000 = 25 MP > 16 MP)
     let pbomb = synthetic::png_pixel_bomb_header();
+    let pbomb_err = inspect(&pbomb, &limits, &InspectOptions::default()).unwrap_err();
     assert!(matches!(
-        inspect(&pbomb, &limits, &InspectOptions::default()),
-        Err(MvfError::PixelsExceeded {
+        pbomb_err,
+        MvfError::PixelsExceeded {
             pixels: 25_000_000,
             ..
-        })
+        }
     ));
+    assert_eq!(pbomb_err.code(), "PIXELS_EXCEEDED");
 
     // Inflate bomb (IDAT expands beyond exact expected raw scanline bytes)
     let ibomb = synthetic::png_inflate_bomb();
-    assert!(matches!(
-        inspect(&ibomb, &limits, &InspectOptions::default()),
-        Err(MvfError::DecompressionBomb { .. })
-    ));
+    let ibomb_err = inspect(&ibomb, &limits, &InspectOptions::default()).unwrap_err();
+    assert!(matches!(ibomb_err, MvfError::DecompressionBomb { .. }));
+    assert_eq!(ibomb_err.code(), "DECOMPRESSION_BOMB");
+
+    // Invalid CRC-32 emits stable code PNG_CRC_FAIL
+    let bad_crc = synthetic::png_invalid_crc();
+    let crc_err = preflight(&bad_crc, &limits, &PreflightOptions::default()).unwrap_err();
+    assert!(matches!(crc_err, MvfError::InvalidCrc { .. }));
+    assert_eq!(crc_err.code(), "PNG_CRC_FAIL");
 }
 
 #[test]
@@ -403,7 +463,7 @@ fn test_bit_exact_idempotence_phys_preservation_and_downscale_short_circuit() {
     assert!(dc1.preserved_phys.is_some());
     assert_eq!(dc1.preserved_phys.unwrap().ppu_x, 11_811);
     let dc1_rep = inspect(&dc1.png_bytes, &limits, &InspectOptions::default()).unwrap();
-    assert_eq!(dc1_rep.forensics.valid_phys, dc1.preserved_phys);
+    assert_eq!(dc1_rep.structural.phys, dc1.preserved_phys);
 
     let dc2 = design_clean(&dc1.png_bytes, &limits).unwrap();
     assert_eq!(
@@ -421,13 +481,15 @@ fn test_bit_exact_idempotence_phys_preservation_and_downscale_short_circuit() {
     assert!(!ai1.has_alpha);
     assert!(ai1.preserved_phys.is_none());
     assert_eq!((ai1.width, ai1.height), (6, 6));
+    assert!(ai1.report.sanitization.as_ref().unwrap().downscaled);
     let ai1_rep = inspect(&ai1.png_bytes, &limits, &InspectOptions::default()).unwrap();
-    assert!(ai1_rep.forensics.valid_phys.is_none());
-    assert_eq!(ai1_rep.forensics.png_color_type, Some(2));
-    assert_eq!(ai1_rep.forensics.ancillary_chunk_count, 0);
+    assert!(ai1_rep.structural.phys.is_none());
+    assert_eq!(ai1_rep.structural.color_type, Some(2));
+    assert_eq!(ai1_rep.structural.ancillary_chunk_count, 0);
 
     // Pass 2 hits strict short-circuit (6 <= 6) and emits bit-exact identical PNG
     let ai2 = ai_safe_export(&ai1.png_bytes, &limits, &ai_opts).unwrap();
+    assert!(!ai2.report.sanitization.as_ref().unwrap().downscaled);
     assert_eq!(
         ai1.png_bytes, ai2.png_bytes,
         "ai_safe_export must be bit-exact idempotent"
@@ -436,10 +498,20 @@ fn test_bit_exact_idempotence_phys_preservation_and_downscale_short_circuit() {
     // 3. Non-sRGB ICC profile bake + bit-exact idempotence (Pass 1 bakes AdobeRGB -> sRGB; Pass 2 is untagged identity)
     let icc_png = synthetic::png_non_srgb_icc();
     let icc_rep = inspect(&icc_png, &limits, &InspectOptions::default()).unwrap();
-    assert!(icc_rep.forensics.has_icc_profile);
-    assert!(icc_rep.forensics.icc_is_non_srgb);
+    assert!(icc_rep.structural.has_iccp);
+    assert!(icc_rep.structural.has_non_srgb_icc);
+    assert!(icc_rep
+        .findings
+        .iter()
+        .any(|f| f.code == "NON_SRGB_ICC" && f.severity == FindingSeverity::Info));
 
     let icc_dc1 = design_clean(&icc_png, &limits).unwrap();
+    assert!(icc_dc1
+        .report
+        .sanitization
+        .as_ref()
+        .unwrap()
+        .color_normalized_to_srgb);
     let icc_dc2 = design_clean(&icc_dc1.png_bytes, &limits).unwrap();
     assert_eq!(
         icc_dc1.png_bytes, icc_dc2.png_bytes,
@@ -527,12 +599,10 @@ fn test_linear_exif_chains_canon_ii_and_kodak_mm_plus_multihop_cycle() {
     canon_app1.extend_from_slice(&canon_tiff);
     let canon_jpg = synthetic::build_minimal_jpeg(16, 8, &[(0xE1, &canon_app1)], &[]);
     let canon_rep = inspect(&canon_jpg, &limits, &InspectOptions::default()).unwrap();
-    assert!(canon_rep.forensics.has_exif);
-    assert_eq!(canon_rep.forensics.exif_orientation, 1);
-    assert_eq!(
-        (canon_rep.forensics.oriented_width, canon_rep.forensics.oriented_height),
-        (16, 8)
-    );
+    assert!(canon_rep.structural.metadata.exif);
+    assert!(!canon_rep.structural.metadata.embedded_thumbnail);
+    assert_eq!(canon_rep.structural.exif_orientation, 1);
+    assert_eq!((canon_rep.structural.width, canon_rep.structural.height), (16, 8));
     let canon_clean = design_clean(&canon_jpg, &limits).unwrap();
     assert_eq!((canon_clean.width, canon_clean.height), (16, 8));
 
@@ -585,12 +655,11 @@ fn test_linear_exif_chains_canon_ii_and_kodak_mm_plus_multihop_cycle() {
         &[],
     );
     let kodak_rep = inspect(&kodak_jpg, &limits, &InspectOptions::default()).unwrap();
-    assert!(kodak_rep.forensics.has_exif);
-    assert_eq!(kodak_rep.forensics.exif_orientation, 6);
-    assert_eq!(
-        (kodak_rep.forensics.oriented_width, kodak_rep.forensics.oriented_height),
-        (8, 16)
-    );
+    assert!(kodak_rep.structural.metadata.exif);
+    assert!(kodak_rep.structural.metadata.xmp_or_iptc);
+    assert!(kodak_rep.structural.metadata.embedded_thumbnail);
+    assert_eq!(kodak_rep.structural.exif_orientation, 6);
+    assert_eq!((kodak_rep.structural.width, kodak_rep.structural.height), (8, 16));
     let kodak_clean = design_clean(&kodak_jpg, &limits).unwrap();
     assert_eq!((kodak_clean.width, kodak_clean.height), (8, 16));
 
@@ -618,4 +687,421 @@ fn test_linear_exif_chains_canon_ii_and_kodak_mm_plus_multihop_cycle() {
         inspect(&cycle_jpg, &limits, &InspectOptions::default()).unwrap_err(),
         MvfError::ExifCycle
     );
+}
+
+#[test]
+fn test_preflight_zero_decode_report_and_resource_estimates() {
+    let limits = LimitsConfig::default();
+    let png = synthetic::png_with_valid_phys();
+    let rep = preflight(&png, &limits, &PreflightOptions::default()).unwrap();
+
+    assert_eq!(rep.schema_version, "1.2.0");
+    assert_eq!(rep.structural.format, ImageFormat::Png);
+    assert_eq!((rep.structural.width, rep.structural.height), (8, 8));
+    assert!(rep.pixel_inspection.is_none());
+    assert!(rep.sanitization.is_none());
+
+    let res = rep.structural.resources;
+    assert_eq!(res.pixel_count, 64);
+    assert_eq!(res.decoded_rgb_bytes, 64 * 3);
+    assert_eq!(res.decoded_rgba_bytes, 64 * 4);
+    assert_eq!(res.estimated_peak_bytes, png.len() as u64 + 64 * 4 * 4);
+
+    // APNG and JPEG MPF header findings in zero-decode preflight
+    let apng_rep = preflight(
+        &synthetic::png_apng_marker(),
+        &limits,
+        &PreflightOptions::default(),
+    )
+    .unwrap();
+    assert!(apng_rep.structural.has_apng);
+    assert!(apng_rep.structural.metadata.apng);
+    assert!(apng_rep
+        .findings
+        .iter()
+        .any(|f| f.code == "APNG_DETECTED" && f.severity == FindingSeverity::Warn));
+
+    let mpf_rep = preflight(
+        &synthetic::jpeg_mpf_marker(),
+        &limits,
+        &PreflightOptions::default(),
+    )
+    .unwrap();
+    assert!(mpf_rep.structural.has_mpf);
+    assert!(mpf_rep.structural.metadata.mpf);
+    assert!(mpf_rep
+        .findings
+        .iter()
+        .any(|f| f.code == "JPEG_MPF_DETECTED" && f.severity == FindingSeverity::Warn));
+}
+
+#[test]
+fn test_unsupported_format_magic_sniffing_webp_gif_pdf_svg() {
+    let limits = LimitsConfig::default();
+    let opts = PreflightOptions::default();
+
+    let webp = b"RIFF\x24\x00\x00\x00WEBPVP8 ";
+    let err_webp = preflight(webp, &limits, &opts).unwrap_err();
+    assert_eq!(
+        err_webp,
+        MvfError::UnsupportedFormat {
+            detected: "webp".to_string()
+        }
+    );
+    assert_eq!(err_webp.code(), "UNSUPPORTED_FORMAT");
+
+    let gif87 = b"GIF87a\x01\x00\x01\x00\x00\x00\x00;";
+    assert_eq!(
+        preflight(gif87, &limits, &opts).unwrap_err(),
+        MvfError::UnsupportedFormat {
+            detected: "gif".to_string()
+        }
+    );
+
+    let gif89 = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;";
+    assert_eq!(
+        preflight(gif89, &limits, &opts).unwrap_err(),
+        MvfError::UnsupportedFormat {
+            detected: "gif".to_string()
+        }
+    );
+
+    let pdf = b"%PDF-1.7\n%binary\n";
+    assert_eq!(
+        preflight(pdf, &limits, &opts).unwrap_err(),
+        MvfError::UnsupportedFormat {
+            detected: "pdf".to_string()
+        }
+    );
+
+    let svg_direct = b"\xEF\xBB\xBF  \n\t<SVG xmlns=\"http://www.w3.org/2000/svg\"></SVG>";
+    assert_eq!(
+        preflight(svg_direct, &limits, &opts).unwrap_err(),
+        MvfError::UnsupportedFormat {
+            detected: "svg".to_string()
+        }
+    );
+
+    let svg_xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- comment -->\n<svg viewBox=\"0 0 10 10\"/>";
+    assert_eq!(
+        preflight(svg_xml, &limits, &opts).unwrap_err(),
+        MvfError::UnsupportedFormat {
+            detected: "svg".to_string()
+        }
+    );
+}
+
+#[test]
+fn test_format_mismatch_warning_on_mime_and_extension() {
+    let limits = LimitsConfig::default();
+    let png = synthetic::png_benign_srgb_gama();
+
+    // PNG bytes claiming JPEG MIME and .jpg filename -> warn FORMAT_MISMATCH, do not reject
+    let mismatch_rep = preflight(
+        &png,
+        &limits,
+        &PreflightOptions {
+            expected_mime: Some("image/jpeg".to_string()),
+            filename: Some("misnamed.JPG".to_string()),
+        },
+    )
+    .unwrap();
+    assert!(mismatch_rep
+        .findings
+        .iter()
+        .any(|f| f.code == "FORMAT_MISMATCH" && f.severity == FindingSeverity::Warn));
+
+    // Matching MIME and extension -> no FORMAT_MISMATCH
+    let match_rep = preflight(
+        &png,
+        &limits,
+        &PreflightOptions {
+            expected_mime: Some("image/png".to_string()),
+            filename: Some("valid.PNG".to_string()),
+        },
+    )
+    .unwrap();
+    assert!(!match_rep
+        .findings
+        .iter()
+        .any(|f| f.code == "FORMAT_MISMATCH"));
+
+    // JPEG bytes with .png extension -> warn FORMAT_MISMATCH
+    let jpg = synthetic::jpeg_trailing_bytes();
+    let jpg_mismatch = preflight(
+        &jpg,
+        &limits,
+        &PreflightOptions {
+            expected_mime: None,
+            filename: Some("actually_jpeg.png".to_string()),
+        },
+    )
+    .unwrap();
+    assert!(jpg_mismatch
+        .findings
+        .iter()
+        .any(|f| f.code == "FORMAT_MISMATCH" && f.severity == FindingSeverity::Warn));
+}
+
+#[test]
+fn test_extended_limits_max_width_max_height_and_estimated_memory() {
+    let png = synthetic::png_exif_orientation_6(); // raw 6x4
+
+    // Enforce max_width
+    let width_limits = LimitsConfig {
+        max_width: Some(4),
+        ..LimitsConfig::default()
+    };
+    let w_err = preflight(&png, &width_limits, &PreflightOptions::default()).unwrap_err();
+    assert!(matches!(
+        w_err,
+        MvfError::DimensionsExceeded {
+            width: 6,
+            height: 4,
+            limit: 4
+        }
+    ));
+    assert_eq!(w_err.code(), "DIM_EXCEEDED");
+
+    // Enforce max_height
+    let height_limits = LimitsConfig {
+        max_height: Some(3),
+        ..LimitsConfig::default()
+    };
+    let h_err = preflight(&png, &height_limits, &PreflightOptions::default()).unwrap_err();
+    assert!(matches!(
+        h_err,
+        MvfError::DimensionsExceeded {
+            width: 6,
+            height: 4,
+            limit: 3
+        }
+    ));
+    assert_eq!(h_err.code(), "DIM_EXCEEDED");
+
+    // Enforce max_estimated_peak_bytes before any pixel decode
+    let mem_limits = LimitsConfig {
+        max_estimated_peak_bytes: Some(128),
+        ..LimitsConfig::default()
+    };
+    let m_err = preflight(&png, &mem_limits, &PreflightOptions::default()).unwrap_err();
+    assert!(matches!(
+        m_err,
+        MvfError::EstimatedMemoryExceeded { limit: 128, .. }
+    ));
+    assert_eq!(m_err.code(), "ESTIMATED_MEMORY_EXCEEDED");
+}
+
+#[test]
+fn test_header_only_privacy_detection_gps_xmp_iptc_and_thumbnails() {
+    let limits = LimitsConfig::default();
+
+    // 1. TIFF with IFD0 tag 0x8825 (GPSInfoIFDPointer) pointing to corrupt/cyclic bytes:
+    //    Stage 0 must flag metadata.gps = true WITHOUT walking the GPS sub-IFD.
+    let mut gps_tiff = Vec::with_capacity(256);
+    gps_tiff.extend_from_slice(b"II");
+    gps_tiff.extend_from_slice(&42u16.to_le_bytes());
+    gps_tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 = 8
+    gps_tiff.extend_from_slice(&2u16.to_le_bytes()); // 2 entries
+    push_tiff_short_entry(&mut gps_tiff, true, 0x0112, 1); // Orientation = 1 (must NOT break loop early!)
+    push_tiff_entry(&mut gps_tiff, true, 0x8825, 4, 1, 100); // GPSInfoIFDPointer -> offset 100
+    gps_tiff.extend_from_slice(&0u32.to_le_bytes()); // next_ifd = 0
+    gps_tiff.resize(256, 0xFF);
+    // Write a self-looping fake IFD at offset 100 to verify GPS sub-IFD is never traversed
+    gps_tiff[100..102].copy_from_slice(&1u16.to_le_bytes());
+    gps_tiff[114..118].copy_from_slice(&100u32.to_le_bytes());
+
+    let mut gps_app1 = b"Exif\0\0".to_vec();
+    gps_app1.extend_from_slice(&gps_tiff);
+    let gps_jpg = synthetic::build_minimal_jpeg(8, 8, &[(0xE1, &gps_app1)], &[]);
+
+    let gps_rep = preflight(&gps_jpg, &limits, &PreflightOptions::default()).unwrap();
+    assert!(gps_rep.structural.metadata.exif);
+    assert!(gps_rep.structural.metadata.gps);
+    assert!(gps_rep
+        .findings
+        .iter()
+        .any(|f| f.code == "PRIVACY_METADATA_PRESENT" && f.severity == FindingSeverity::Info));
+
+    let gps_raw = clean_raw_pixels(&gps_jpg, &limits, &RawCleanOptions::default()).unwrap();
+    let removed = &gps_raw.report.sanitization.as_ref().unwrap().removed_categories;
+    assert!(removed.contains(&"exif".to_string()));
+    assert!(removed.contains(&"gps".to_string()));
+
+    // 2. PNG with compressed iTXt keyword "XML:com.adobe.xmp" and invalid zlib payload:
+    //    Stage 0 must detect xmp_or_iptc + text_chunks with ZERO zlib inflation.
+    let ihdr = synthetic::make_ihdr(4, 4, 8, 2);
+    let rgb = vec![100u8; 4 * 4 * 3];
+    let idat = synthetic::compress_unfiltered_rows(&rgb, 12, 4);
+    let mut itxt = b"XML:com.adobe.xmp\0".to_vec();
+    itxt.push(1); // compression flag = compressed
+    itxt.push(0); // compression method = 0
+    itxt.push(0); // empty language tag NUL
+    itxt.push(0); // empty translated keyword NUL
+    itxt.extend_from_slice(b"NOT_VALID_ZLIB_BYTES");
+    let xmp_png = synthetic::build_raw_png(
+        &[
+            (b"IHDR", &ihdr),
+            (b"iTXt", &itxt),
+            (b"IDAT", &idat),
+            (b"IEND", &[]),
+        ],
+        &[],
+    );
+    let xmp_rep = preflight(&xmp_png, &limits, &PreflightOptions::default()).unwrap();
+    assert!(xmp_rep.structural.metadata.xmp_or_iptc);
+    assert!(xmp_rep.structural.metadata.text_chunks);
+    assert!(xmp_rep
+        .findings
+        .iter()
+        .any(|f| f.code == "PRIVACY_METADATA_PRESENT" && f.severity == FindingSeverity::Info));
+
+    // 3. JPEG with APP0 JFIF thumbnail dims (2x2), APP13 Photoshop 3.0 IPTC, and COM comment
+    let mut jfif = Vec::new();
+    jfif.extend_from_slice(b"JFIF\0");
+    jfif.extend_from_slice(&[1, 1, 0, 0, 1, 0, 1]); // ver 1.1, units=0, density 1x1
+    jfif.push(2); // Xthumbnail = 2
+    jfif.push(2); // Ythumbnail = 2
+    jfif.extend_from_slice(&[0u8; 2 * 2 * 3]); // thumbnail RGB bytes
+    let iptc = b"Photoshop 3.0\08BIM\x04\x04";
+    let comment = b"Camera comment";
+    let meta_jpg = synthetic::build_minimal_jpeg(
+        8,
+        8,
+        &[(0xE0, &jfif), (0xED, iptc), (0xFE, comment)],
+        &[],
+    );
+    let meta_rep = preflight(&meta_jpg, &limits, &PreflightOptions::default()).unwrap();
+    assert!(meta_rep.structural.metadata.embedded_thumbnail);
+    assert!(meta_rep.structural.metadata.xmp_or_iptc);
+    assert!(meta_rep.structural.metadata.text_chunks);
+    assert!(meta_rep
+        .findings
+        .iter()
+        .any(|f| f.code == "PRIVACY_METADATA_PRESENT" && f.severity == FindingSeverity::Info));
+}
+
+#[test]
+fn test_clean_raw_pixels_design_clean_ai_safe_and_alpha_weighted_downscale() {
+    let limits = LimitsConfig::default();
+
+    // 1. DesignClean on transparent PNG -> 4-channel straight RGBA, no PNG encoding
+    let phys_png = synthetic::png_with_valid_phys();
+    let raw_dc = clean_raw_pixels(
+        &phys_png,
+        &limits,
+        &RawCleanOptions {
+            mode: CleanMode::DesignClean,
+            max_long_edge: None,
+            background_rgb: [255, 255, 255],
+        },
+    )
+    .unwrap();
+    assert_eq!((raw_dc.width, raw_dc.height), (8, 8));
+    assert_eq!(raw_dc.channels, 4);
+    assert_eq!(raw_dc.stride, 8 * 4);
+    assert_eq!(raw_dc.alpha_mode, "straight");
+    assert_eq!(raw_dc.color_space, "sRGB");
+    assert!(!raw_dc.exif_applied);
+    assert_eq!(raw_dc.pixels.len(), 8 * 8 * 4);
+    let san_dc = raw_dc.report.sanitization.as_ref().unwrap();
+    assert_eq!(san_dc.mode, "design_clean");
+    assert!(!san_dc.downscaled);
+    assert!(san_dc
+        .removed_categories
+        .contains(&"hidden_alpha_rgb".to_string()));
+
+    // 2. DesignClean on fully opaque PNG -> packed to 3-channel opaque RGB
+    let opaque_png = synthetic::png_benign_srgb_gama();
+    let raw_opaque = clean_raw_pixels(&opaque_png, &limits, &RawCleanOptions::default()).unwrap();
+    assert_eq!((raw_opaque.width, raw_opaque.height), (4, 4));
+    assert_eq!(raw_opaque.channels, 3);
+    assert_eq!(raw_opaque.stride, 4 * 3);
+    assert_eq!(raw_opaque.alpha_mode, "opaque");
+    assert_eq!(raw_opaque.pixels.len(), 4 * 4 * 3);
+
+    // 3. Alpha-weighted exact integer area-averaging downscale for RGBA (8x4 -> 4x2):
+    //    Columns 0..3 = opaque red (255, 0, 0, 255)
+    //    Column 3 = transparent hidden cyan (0, 255, 255, 0) -> shares destination x=1 with column 2 (opaque red)!
+    //    Columns 4..8 = transparent hidden cyan (0, 255, 255, 0)
+    //    Without alpha-weighting, x=1 would be contaminated by cyan (128, 128, 128, 128).
+    //    With alpha-weighted averaging, x=1 MUST have pure red RGB (255, 0, 0) with alpha ~ 128.
+    let w = 8usize;
+    let h = 4usize;
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let off = (y * w + x) * 4;
+            if x < 3 {
+                rgba[off..off + 4].copy_from_slice(&[255, 0, 0, 255]);
+            } else {
+                rgba[off..off + 4].copy_from_slice(&[0, 255, 255, 0]);
+            }
+        }
+    }
+    let ihdr = synthetic::make_ihdr(w as u32, h as u32, 8, 6);
+    let idat = synthetic::compress_unfiltered_rows(&rgba, w * 4, h);
+    let edge_png =
+        synthetic::build_raw_png(&[(b"IHDR", &ihdr), (b"IDAT", &idat), (b"IEND", &[])], &[]);
+
+    let raw_down = clean_raw_pixels(
+        &edge_png,
+        &limits,
+        &RawCleanOptions {
+            mode: CleanMode::DesignClean,
+            max_long_edge: Some(4),
+            background_rgb: [255, 255, 255],
+        },
+    )
+    .unwrap();
+    assert_eq!((raw_down.width, raw_down.height), (4, 2));
+    assert_eq!(raw_down.channels, 4);
+    assert_eq!(raw_down.alpha_mode, "straight");
+    assert!(raw_down.report.sanitization.as_ref().unwrap().downscaled);
+
+    // Pixel (0, 0): fully opaque red (255, 0, 0, 255)
+    assert_eq!(&raw_down.pixels[0..4], &[255, 0, 0, 255]);
+    // Pixel (1, 0): half opaque red + half transparent cyan -> alpha-weighted RGB MUST be pure red (255, 0, 0), alpha = 128
+    assert_eq!(&raw_down.pixels[4..8], &[255, 0, 0, 128]);
+    // Pixel (2, 0) & (3, 0): distance 1 and 2 from visible (1, 0) -> alpha == 0 with bled red RGB (255, 0, 0, 0), never cyan!
+    assert_eq!(&raw_down.pixels[8..12], &[255, 0, 0, 0]);
+    assert_eq!(&raw_down.pixels[12..16], &[255, 0, 0, 0]);
+
+    // Short-circuit no-op when max_long_edge >= max(w, h)
+    let raw_noop = clean_raw_pixels(
+        &edge_png,
+        &limits,
+        &RawCleanOptions {
+            mode: CleanMode::DesignClean,
+            max_long_edge: Some(16),
+            background_rgb: [255, 255, 255],
+        },
+    )
+    .unwrap();
+    assert_eq!((raw_noop.width, raw_noop.height), (8, 4));
+    assert!(!raw_noop.report.sanitization.as_ref().unwrap().downscaled);
+
+    // 4. AiSafeExport with custom background_rgb + max_long_edge -> 3-channel opaque RGB
+    let raw_ai = clean_raw_pixels(
+        &edge_png,
+        &limits,
+        &RawCleanOptions {
+            mode: CleanMode::AiSafeExport,
+            max_long_edge: Some(4),
+            background_rgb: [10, 20, 30],
+        },
+    )
+    .unwrap();
+    assert_eq!((raw_ai.width, raw_ai.height), (4, 2));
+    assert_eq!(raw_ai.channels, 3);
+    assert_eq!(raw_ai.stride, 4 * 3);
+    assert_eq!(raw_ai.alpha_mode, "opaque");
+    assert_eq!(raw_ai.color_space, "sRGB");
+    assert!(raw_ai.report.sanitization.as_ref().unwrap().downscaled);
+    assert_eq!(
+        raw_ai.report.sanitization.as_ref().unwrap().mode,
+        "ai_safe_export"
+    );
+    // Pixel (3, 0) was completely transparent -> flattened to background_rgb [10, 20, 30]
+    assert_eq!(&raw_ai.pixels[9..12], &[10, 20, 30]);
 }

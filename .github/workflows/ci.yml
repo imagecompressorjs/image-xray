@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Check wasm32-unknown-unknown compilation
+        run: cargo check --target wasm32-unknown-unknown -p mvf-core -p mvf-wasm
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Install wasm-pack 0.15.1
+        run: cargo install wasm-pack --version 0.15.1 --locked
+
+      - name: Build mvf-wasm for Node.js
+        run: wasm-pack build crates/mvf-wasm --target nodejs --profile wasm-release --no-gitignore --out-dir ../../target/wasm-node-pkg
+
+      - name: Build release mvf-cli
+        run: cargo build --release -p mvf-cli
+
+      - name: Verify bit-exact parity between native x86_64 and wasm32
+        run: node scripts/verify_cross_target.mjs

@@ -49,7 +49,7 @@ pub fn inspect(
     })
 }
 
-/// Mode A — `design_clean`:
+/// Mode A - `design_clean`:
 ///
 /// - Enforces Stage 0 guards and fail-closed HDR `cICP`/ICC gate.
 /// - Bakes authoritative ICC/color to 8-bit sRGB (RGB only; alpha untouched; zero-drift bypass for sRGB).
@@ -95,14 +95,14 @@ pub fn design_clean(input: &[u8], limits: &LimitsConfig) -> Result<CleanOutput, 
     })
 }
 
-/// Mode B — `ai_safe_export`:
+/// Mode B - `ai_safe_export`:
 ///
 /// - Enforces Stage 0 guards and fail-closed HDR `cICP`/ICC gate.
 /// - Bakes authoritative ICC/color to 8-bit sRGB and EXIF Orientation to upright geometry.
 /// - Unconditionally flattens onto `opts.background_rgb` (default `[255, 255, 255]`) into opaque RGB.
 /// - Optionally downscales to `(max_width, max_height)` via exact integer box/area averaging with
 ///   strict short-circuit no-op when already within bounds.
-/// - Emits strict canonical Color Type 2 (RGB) PNG (`IHDR + IDAT + IEND` ONLY — always strips `pHYs`,
+/// - Emits strict canonical Color Type 2 (RGB) PNG (`IHDR + IDAT + IEND` ONLY, always strips `pHYs`,
 ///   all ancillary chunks, and all trailing bytes).
 /// - Guarantees bit-exact idempotence: `ai_safe_export(&ai_safe_export(x).png_bytes) == ai_safe_export(x)`.
 pub fn ai_safe_export(

@@ -136,7 +136,7 @@ pub fn compute_xray(rgba: &[u8], width: u32, height: u32, opts: &InspectOptions)
 ///   Every `alpha > 0` pixel (opaque or semi-transparent) is strictly read-only thereafter.
 /// - Step B Pass 1 (Chebyshev distance 1): Alpha-weighted rounded integer mean from `mask_0 == 1`
 ///   8-connected neighbors into `buf1` / `mask_1`.
-/// - Step B Pass 2 (Chebyshev distance 2 — Ping-Pong Separate Buffer): Read strictly from finished
+/// - Step B Pass 2 (Chebyshev distance 2, Ping-Pong Separate Buffer): Read strictly from finished
 ///   `buf1` and `mask_1`, write into separate `buf2` using rounded unweighted integer mean of
 ///   8-connected Pass-1 neighbors. Guarantees exact horizontal & vertical flip symmetry.
 /// - Pixels at Chebyshev distance >= 3 remain `(0, 0, 0, 0)`.
@@ -189,7 +189,7 @@ pub fn design_clean_scrub_and_bleed(rgba: &[u8], width: u32, height: u32) -> (Ve
         return (buf0, true);
     }
 
-    // Step B — Pass 1 (Distance 1): read strictly from buf0/mask_0, write to separate buf1/mask_1.
+    // Step B - Pass 1 (Distance 1): read strictly from buf0/mask_0, write to separate buf1/mask_1.
     let mut buf1 = buf0.clone();
     let mut mask_1 = vec![0u8; n];
 
@@ -239,7 +239,7 @@ pub fn design_clean_scrub_and_bleed(rgba: &[u8], width: u32, height: u32) -> (Ve
         }
     }
 
-    // Step B — Pass 2 (Distance 2 — Ping-Pong Separate Buffer):
+    // Step B - Pass 2 (Distance 2, Ping-Pong Separate Buffer):
     // Read strictly from finished buf1 and mask_1; write ONLY to separate buf2.
     let mut buf2 = buf1.clone();
 

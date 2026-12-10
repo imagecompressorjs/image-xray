@@ -1,5 +1,5 @@
 //! Deterministic in-memory adversarial & edge-case image corpus generator.
-//! Zero OS calls, zero randomness — safe for `wasm32-unknown-unknown` and unit/stress suites.
+//! Zero OS calls, zero randomness: safe for `wasm32-unknown-unknown` and unit/stress suites.
 
 use miniz_oxide::deflate::compress_to_vec_zlib;
 

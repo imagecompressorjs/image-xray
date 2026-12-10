@@ -197,7 +197,7 @@ pub fn encode_canonical_png_with_profile(
     ihdr[12] = 0; // interlace = none
     write_png_chunk(&mut out, b"IHDR", &ihdr)?;
 
-    // 2. Optional valid pHYs (9 bytes — emitted ONLY by design_clean when input had valid pHYs)
+    // 2. Optional valid pHYs (9 bytes: emitted ONLY by design_clean when input had valid pHYs)
     if let Some(p) = phys {
         let mut phys_buf = [0u8; 9];
         phys_buf[0..4].copy_from_slice(&p.ppu_x.to_be_bytes());

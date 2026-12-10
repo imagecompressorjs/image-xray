@@ -1157,7 +1157,7 @@ fn render_markdown(report: &AuditReport) -> String {
         report.workers, report.timeout_secs, report.inspected_files, report.global_peak_rss_mb
     ));
 
-    md.push_str("## Table 1 — Run Health, Throughput & Idempotence\n\n");
+    md.push_str("## Table 1: Run Health, Throughput & Idempotence\n\n");
     md.push_str("| Corpus | Files | Cleaned_OK | Rejected_Guard | Decode_Err | Panics_Crashes | Idemp_DC_Pct | Idemp_AI_Pct | Peak_RSS_MB | Med_p95_ms_MP | DC_Size_Delta_Pct |\n");
     md.push_str("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
     for r in &report.table1_health {
@@ -1178,7 +1178,7 @@ fn render_markdown(report: &AuditReport) -> String {
         ));
     }
 
-    md.push_str("\n## Table 2 — Objective Forensic Prevalence\n\n");
+    md.push_str("\n## Table 2: Objective Forensic Prevalence\n\n");
     md.push_str("| Anomaly_Fact | File_Count | Prevalence_Pct | Max_Observed |\n");
     md.push_str("| :--- | ---: | ---: | :--- |\n");
     for r in &report.table2_forensics {
@@ -1188,7 +1188,7 @@ fn render_markdown(report: &AuditReport) -> String {
         ));
     }
 
-    md.push_str("\n## Table 3 — Guard & Error Breakdown\n\n");
+    md.push_str("\n## Table 3: Guard & Error Breakdown\n\n");
     md.push_str("| Reason_Code | Count | Sample_Paths |\n");
     md.push_str("| :--- | ---: | :--- |\n");
     if report.table3_errors.is_empty() {

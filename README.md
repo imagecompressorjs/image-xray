@@ -2,7 +2,7 @@
 
 `mvf` is a pure-Rust, MIT OR Apache-2.0 licensed image inspection and deterministic cleaning engine for PNG and JPEG containers. It combines Stage 0 pre-decode container guards, non-premultiplied pixel X-Ray diagnostics, and bit-exact canonical PNG output across Linux `x86_64` and `wasm32-unknown-unknown`.
 
-Live browser testbench (GitHub Pages): `https://<USER>.github.io/<REPO>/`
+Live browser testbench (GitHub Pages): `https://imagecompressorjs.github.io/image-xray/`
 
 ## Architecture
 

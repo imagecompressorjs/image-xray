@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>mvf: Local Image X-Ray & Cleaner</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <main class="shell">
+    <header class="header">
+      <h1>mvf</h1>
+      <p class="subtitle">Runs 100% locally in WebAssembly. No files leave your browser.</p>
+    </header>
+
+    <section class="controls-bar" aria-label="Image input and cleaner mode">
+      <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop a PNG or JPEG file or click to choose">
+        <input id="file-input" type="file" accept="image/png,image/jpeg,.png,.jpg,.jpeg,.jfif,.apng" hidden />
+        <span class="dropzone-primary">Drop PNG or JPEG here, or click to select</span>
+        <span id="file-name" class="dropzone-file"></span>
+      </div>
+
+      <div class="toolbar-row">
+        <div class="sample-group" role="group" aria-label="Built-in samples">
+          <button id="btn-sample-alpha" type="button" class="btn btn-secondary">
+            Load Sample: Hidden Alpha PNG
+          </button>
+          <button id="btn-sample-exif" type="button" class="btn btn-secondary">
+            Load Sample: Rotated EXIF JPEG
+          </button>
+        </div>
+
+        <div class="mode-group" role="radiogroup" aria-label="Cleaner mode">
+          <button id="mode-design" type="button" class="mode-btn is-active" data-mode="design_clean" aria-pressed="true">
+            Design Clean
+          </button>
+          <button id="mode-ai" type="button" class="mode-btn" data-mode="ai_safe_export" aria-pressed="false">
+            AI-Safe Export
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <div id="busy-line" class="busy-line" hidden>Processing locally in WebAssembly...</div>
+
+    <section id="error-banner" class="error-banner" role="alert" hidden>
+      <strong id="error-code"></strong>
+      <span id="error-message"></span>
+    </section>
+
+    <section id="workspace" class="workspace" hidden>
+      <div class="summary-bar" aria-label="Summary metrics">
+        <div class="metric">
+          <span class="metric-label">Dimensions</span>
+          <span id="metric-dims" class="metric-value"></span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Size</span>
+          <span id="metric-size" class="metric-value"></span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Clean Time</span>
+          <span id="metric-time" class="metric-value"></span>
+        </div>
+        <div class="summary-actions">
+          <button id="btn-download" type="button" class="btn btn-primary" disabled>
+            Download Cleaned PNG
+          </button>
+        </div>
+      </div>
+
+      <section class="findings-section" aria-label="Triggered findings">
+        <div id="findings-list" class="findings-list"></div>
+        <p id="findings-clean" class="findings-clean" hidden>
+          No hidden data or container anomalies found.
+        </p>
+      </section>
+
+      <div id="reveal-bar" class="reveal-bar" hidden>
+        <label class="toggle-label">
+          <input id="toggle-reveal" type="checkbox" />
+          <span>Reveal Hidden Alpha=0 RGB</span>
+        </label>
+        <span id="reveal-hint" class="reveal-hint">
+          Shows non-premultiplied RGB stored behind alpha = 0 pixels.
+        </span>
+      </div>
+
+      <section class="preview-grid" aria-label="Before and after preview">
+        <figure class="preview-card">
+          <figcaption class="preview-caption">
+            <span>Before</span>
+            <span id="before-meta" class="preview-meta"></span>
+          </figcaption>
+          <div class="preview-stage">
+            <img id="before-img" alt="Original uploaded image preview" />
+            <canvas id="before-canvas" hidden></canvas>
+          </div>
+        </figure>
+
+        <figure class="preview-card">
+          <figcaption class="preview-caption">
+            <span>After</span>
+            <span id="after-meta" class="preview-meta"></span>
+          </figcaption>
+          <div class="preview-stage">
+            <img id="after-img" alt="Cleaned PNG preview" />
+            <canvas id="after-canvas" hidden></canvas>
+            <div id="after-blocked" class="after-blocked" hidden>
+              Output blocked by fail-closed policy.
+            </div>
+          </div>
+        </figure>
+      </section>
+
+      <details id="json-details" class="json-details">
+        <summary>Raw X-Ray JSON</summary>
+        <pre id="raw-json" class="raw-json"></pre>
+      </details>
+    </section>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

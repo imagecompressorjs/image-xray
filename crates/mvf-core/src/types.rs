@@ -4,7 +4,7 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LimitsConfig {
-    /// Maximum accepted input file size in bytes (default: 25 MiB).
+    /// Maximum accepted input file size in bytes (default: 64 MiB).
     pub max_file_bytes: usize,
     /// Maximum total pixel count `width * height` (default: 16,000,000).
     pub max_pixels: u64,
@@ -37,7 +37,7 @@ pub struct LimitsConfig {
 impl Default for LimitsConfig {
     fn default() -> Self {
         Self {
-            max_file_bytes: 25 * 1024 * 1024,
+            max_file_bytes: 64 * 1024 * 1024,
             max_pixels: 16_000_000,
             max_dim: 16_384,
             max_aspect_ratio: 16,

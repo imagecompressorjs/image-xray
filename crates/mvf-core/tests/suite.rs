@@ -271,6 +271,22 @@ fn test_cycle_safe_exif_rejection_jpeg_and_png_plus_embedded_thumb_eoi() {
 #[test]
 fn test_adversarial_stage0_guards_progressive_idat_flood_pixel_and_inflate_bombs() {
     let limits = LimitsConfig::default();
+    assert_eq!(limits.max_file_bytes, 64 * 1024 * 1024);
+
+    // File-size guard check using a small custom limit (avoids allocating >64 MiB in unit tests)
+    let tiny_limits = LimitsConfig {
+        max_file_bytes: 64,
+        ..LimitsConfig::default()
+    };
+    let sample_png = synthetic::png_benign_srgb_gama();
+    assert!(sample_png.len() > tiny_limits.max_file_bytes);
+    assert_eq!(
+        inspect(&sample_png, &tiny_limits, &InspectOptions::default()).unwrap_err(),
+        MvfError::FileTooLarge {
+            size: sample_png.len(),
+            limit: 64,
+        }
+    );
 
     // 100-scan progressive JPEG
     let prog = synthetic::jpeg_100_scans_progressive();

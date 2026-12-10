@@ -64,6 +64,12 @@ enum FileOutcome {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct IdempFailureInfo {
+    reason: String,
+    detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct WorkerResponse {
     outcome: FileOutcome,
     reason_code: Option<String>,
@@ -72,6 +78,8 @@ struct WorkerResponse {
     dc_out_bytes: usize,
     dc_idempotent: bool,
     ai_idempotent: bool,
+    #[serde(default)]
+    idemp_failures: Vec<IdempFailureInfo>,
     #[allow(dead_code)]
     dc_pass1_ms: Option<f64>,
     #[allow(dead_code)]
@@ -473,6 +481,13 @@ fn classify_crash_status(status: ExitStatus) -> (&'static str, String) {
     )
 }
 
+fn first_diff_offset(a: &[u8], b: &[u8]) -> usize {
+    a.iter()
+        .zip(b.iter())
+        .position(|(x, y)| x != y)
+        .unwrap_or_else(|| a.len().min(b.len()))
+}
+
 fn process_single_file(path_str: &str) -> WorkerResponse {
     let limits = LimitsConfig::default();
     let pid = std::process::id();
@@ -489,6 +504,7 @@ fn process_single_file(path_str: &str) -> WorkerResponse {
                 dc_out_bytes: 0,
                 dc_idempotent: false,
                 ai_idempotent: false,
+                idemp_failures: Vec::new(),
                 dc_pass1_ms: None,
                 total_harness_ms: t_total.elapsed().as_secs_f64() * 1000.0,
                 ms_per_mp: None,
@@ -511,6 +527,7 @@ fn process_single_file(path_str: &str) -> WorkerResponse {
             dc_out_bytes: 0,
             dc_idempotent: false,
             ai_idempotent: false,
+            idemp_failures: Vec::new(),
             dc_pass1_ms: None,
             total_harness_ms: t_total.elapsed().as_secs_f64() * 1000.0,
             ms_per_mp: None,
@@ -530,6 +547,7 @@ fn process_single_file(path_str: &str) -> WorkerResponse {
                 dc_out_bytes: 0,
                 dc_idempotent: false,
                 ai_idempotent: false,
+                idemp_failures: Vec::new(),
                 dc_pass1_ms: None,
                 total_harness_ms: t_total.elapsed().as_secs_f64() * 1000.0,
                 ms_per_mp: None,
@@ -559,6 +577,7 @@ fn process_single_file(path_str: &str) -> WorkerResponse {
                 dc_out_bytes: 0,
                 dc_idempotent: false,
                 ai_idempotent: false,
+                idemp_failures: Vec::new(),
                 dc_pass1_ms: None,
                 total_harness_ms: t_total.elapsed().as_secs_f64() * 1000.0,
                 ms_per_mp: None,
@@ -594,6 +613,8 @@ fn process_single_file(path_str: &str) -> WorkerResponse {
     let pixels = x.total_pixels;
     drop(insp);
 
+    let mut idemp_failures: Vec<IdempFailureInfo> = Vec::new();
+
     // Mode A: single-pass DesignClean Pass-1 timing + Pass-2 bit-exact idempotence check
     let t_dc1 = Instant::now();
     let (dc_out_bytes, dc_idempotent, dc_pass1_ms) = match design_clean(&input, &limits) {
@@ -601,8 +622,35 @@ fn process_single_file(path_str: &str) -> WorkerResponse {
             let pass1_ms = t_dc1.elapsed().as_secs_f64() * 1000.0;
             let out_len = dc1.png_bytes.len();
             let idem = match design_clean(&dc1.png_bytes, &limits) {
-                Ok(dc2) => dc2.png_bytes == dc1.png_bytes,
-                Err(_) => false,
+                Ok(dc2) => {
+                    if dc2.png_bytes == dc1.png_bytes {
+                        true
+                    } else {
+                        let diff_off = first_diff_offset(&dc1.png_bytes, &dc2.png_bytes);
+                        idemp_failures.push(IdempFailureInfo {
+                            reason: "IdempMismatch".to_string(),
+                            detail: format!(
+                                "mode=design_clean pass1_len={} pass2_len={} first_diff_offset={}",
+                                out_len,
+                                dc2.png_bytes.len(),
+                                diff_off
+                            ),
+                        });
+                        false
+                    }
+                }
+                Err(e) => {
+                    idemp_failures.push(IdempFailureInfo {
+                        reason: "IdempPass2Err".to_string(),
+                        detail: format!(
+                            "mode=design_clean pass1_len={} error_code={} error={}",
+                            out_len,
+                            e.reason_code(),
+                            e
+                        ),
+                    });
+                    false
+                }
             };
             drop(dc1);
             (out_len, idem, pass1_ms)
@@ -624,6 +672,7 @@ fn process_single_file(path_str: &str) -> WorkerResponse {
                 dc_out_bytes: 0,
                 dc_idempotent: false,
                 ai_idempotent: false,
+                idemp_failures,
                 dc_pass1_ms: None,
                 total_harness_ms: t_total.elapsed().as_secs_f64() * 1000.0,
                 ms_per_mp: None,
@@ -637,9 +686,37 @@ fn process_single_file(path_str: &str) -> WorkerResponse {
     let ai_opts = AiSafeOptions::default();
     let ai_idempotent = match ai_safe_export(&input, &limits, &ai_opts) {
         Ok(ai1) => {
+            let pass1_len = ai1.png_bytes.len();
             let idem = match ai_safe_export(&ai1.png_bytes, &limits, &ai_opts) {
-                Ok(ai2) => ai2.png_bytes == ai1.png_bytes,
-                Err(_) => false,
+                Ok(ai2) => {
+                    if ai2.png_bytes == ai1.png_bytes {
+                        true
+                    } else {
+                        let diff_off = first_diff_offset(&ai1.png_bytes, &ai2.png_bytes);
+                        idemp_failures.push(IdempFailureInfo {
+                            reason: "IdempMismatch".to_string(),
+                            detail: format!(
+                                "mode=ai_safe_export pass1_len={} pass2_len={} first_diff_offset={}",
+                                pass1_len,
+                                ai2.png_bytes.len(),
+                                diff_off
+                            ),
+                        });
+                        false
+                    }
+                }
+                Err(e) => {
+                    idemp_failures.push(IdempFailureInfo {
+                        reason: "IdempPass2Err".to_string(),
+                        detail: format!(
+                            "mode=ai_safe_export pass1_len={} error_code={} error={}",
+                            pass1_len,
+                            e.reason_code(),
+                            e
+                        ),
+                    });
+                    false
+                }
             };
             drop(ai1);
             idem
@@ -661,6 +738,7 @@ fn process_single_file(path_str: &str) -> WorkerResponse {
                 dc_out_bytes,
                 dc_idempotent,
                 ai_idempotent: false,
+                idemp_failures,
                 dc_pass1_ms: Some(dc_pass1_ms),
                 total_harness_ms: t_total.elapsed().as_secs_f64() * 1000.0,
                 ms_per_mp: None,
@@ -689,6 +767,7 @@ fn process_single_file(path_str: &str) -> WorkerResponse {
         dc_out_bytes,
         dc_idempotent,
         ai_idempotent,
+        idemp_failures,
         dc_pass1_ms: Some(dc_pass1_ms),
         total_harness_ms,
         ms_per_mp: Some(ms_per_mp),
@@ -723,6 +802,7 @@ fn run_worker_mode() -> io::Result<()> {
                     dc_out_bytes: 0,
                     dc_idempotent: false,
                     ai_idempotent: false,
+                    idemp_failures: Vec::new(),
                     dc_pass1_ms: None,
                     total_harness_ms: 0.0,
                     ms_per_mp: None,
@@ -756,6 +836,7 @@ fn run_worker_mode() -> io::Result<()> {
                     dc_out_bytes: 0,
                     dc_idempotent: false,
                     ai_idempotent: false,
+                    idemp_failures: Vec::new(),
                     dc_pass1_ms: None,
                     total_harness_ms: 0.0,
                     ms_per_mp: None,
@@ -1369,7 +1450,7 @@ fn main() {
                                             record_reason(&mut st.reasons, "Panic", &path_s);
                                             st.failures.push(FailureRecord {
                                                 corpus: job.corpus.clone(),
-                                                path: path_s,
+                                                path: path_s.clone(),
                                                 reason: "Panic".to_string(),
                                                 detail: resp
                                                     .error_detail
@@ -1378,6 +1459,14 @@ fn main() {
                                             ProgressKind::Crash
                                         }
                                     };
+                                    for idemp_fail in resp.idemp_failures {
+                                        st.failures.push(FailureRecord {
+                                            corpus: job.corpus.clone(),
+                                            path: path_s.clone(),
+                                            reason: idemp_fail.reason,
+                                            detail: idemp_fail.detail,
+                                        });
+                                    }
                                     st.progress
                                         .record_and_maybe_print(&job.corpus, progress_kind);
                                 }

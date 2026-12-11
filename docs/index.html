@@ -3,136 +3,685 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>mvf: Local Image X-Ray & Cleaner</title>
+  <title>Image Xray: Local PNG &amp; JPEG Preflight and Sanitization Engine</title>
+  <meta name="description" content="Inspect PNG and JPEG structure, hidden alpha=0 RGB payloads, EXIF metadata, and color conflicts locally in WebAssembly. Zero-decode preflight and deterministic 8-bit sRGB sanitization." />
+  <!-- <meta name="google-site-verification" content="PASTE_GSC_TOKEN_HERE" /> -->
+  <link rel="canonical" href="https://imagecompressorjs.github.io/image-xray/" />
+  <meta property="og:title" content="Image Xray: Local PNG &amp; JPEG Preflight and Sanitization Engine" />
+  <meta property="og:description" content="Pure-Rust and WebAssembly PNG/JPEG preflight inspection, container forensics, and deterministic 8-bit sRGB sanitization running 100% locally in the browser." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://imagecompressorjs.github.io/image-xray/" />
+  <meta property="og:site_name" content="Image Xray" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content="Image Xray: Local PNG &amp; JPEG Preflight and Sanitization Engine" />
+  <meta name="twitter:description" content="Zero-decode PNG/JPEG preflight guard, hidden alpha=0 RGB inspector, and deterministic 8-bit sRGB sanitizer in pure Rust and WebAssembly." />
   <link rel="stylesheet" href="./style.css" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Image Xray",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Web, Linux, macOS, Windows",
+    "softwareVersion": "1.2.0",
+    "description": "Pure-Rust and WebAssembly PNG/JPEG preflight inspection, container forensics, and deterministic 8-bit sRGB sanitization engine.",
+    "url": "https://imagecompressorjs.github.io/image-xray/",
+    "codeRepository": "https://github.com/imagecompressorjs/image-xray",
+    "license": "https://github.com/imagecompressorjs/image-xray/blob/main/LICENSE",
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    }
+  }
+  </script>
 </head>
 <body>
+  <header class="top-nav">
+    <div class="top-nav-inner">
+      <a class="brand-link" href="#tool" aria-label="Image Xray home">
+        <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+          <path d="M9 12l2 2 4-4" />
+        </svg>
+        <span class="brand-name">Image Xray</span>
+        <span class="brand-version">v1.2.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a class="nav-link is-active" href="#tool">Live Tool</a>
+        <a class="nav-link" href="#scope">Scope</a>
+        <a class="nav-link" href="#architecture">Architecture</a>
+        <a class="nav-link" href="#benchmarks">Benchmarks</a>
+        <a class="nav-link" href="#faq">FAQ</a>
+        <a class="nav-link" href="#roadmap">Changelog</a>
+        <a class="nav-link" href="./bench.html">Bench Harness</a>
+        <a class="nav-link nav-link-external" href="https://github.com/imagecompressorjs/image-xray" target="_blank" rel="noopener noreferrer">
+          <span>GitHub</span>
+          <svg class="nav-ext-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+            <polyline points="15 3 21 3 21 9" />
+            <line x1="10" y1="14" x2="21" y2="3" />
+          </svg>
+        </a>
+      </nav>
+    </div>
+  </header>
+
   <main class="shell">
-    <header class="header">
-      <h1>mvf</h1>
-      <p class="subtitle">Runs 100% locally in WebAssembly. No files leave your browser.</p>
-    </header>
-
-    <section class="controls-bar" aria-label="Image input and cleaner mode">
-      <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop a PNG or JPEG file or click to choose">
-        <input id="file-input" type="file" accept="image/png,image/jpeg,.png,.jpg,.jpeg,.jfif,.apng" hidden />
-        <span class="dropzone-primary">Drop PNG or JPEG here, or click to select</span>
-        <span id="file-name" class="dropzone-file"></span>
-      </div>
-
-      <div class="toolbar-row">
-        <div class="sample-group" role="group" aria-label="Built-in samples">
-          <button id="btn-sample-alpha" type="button" class="btn btn-secondary">
-            Load Sample: Hidden Alpha PNG
-          </button>
-          <button id="btn-sample-exif" type="button" class="btn btn-secondary">
-            Load Sample: Rotated EXIF JPEG
-          </button>
-        </div>
-
-        <div class="mode-group" role="radiogroup" aria-label="Cleaner mode">
-          <button id="mode-design" type="button" class="mode-btn is-active" data-mode="design_clean" aria-pressed="true">
-            Design Clean
-          </button>
-          <button id="mode-ai" type="button" class="mode-btn" data-mode="ai_safe_export" aria-pressed="false">
-            AI-Safe Export
-          </button>
-        </div>
-      </div>
-    </section>
-
-    <div id="busy-line" class="busy-line" hidden>Processing locally in WebAssembly...</div>
-
-    <section id="error-banner" class="error-banner" role="alert" hidden>
-      <strong id="error-code"></strong>
-      <span id="error-message"></span>
-    </section>
-
-    <section id="workspace" class="workspace" hidden>
-      <div class="summary-bar" aria-label="Summary metrics">
-        <div class="metric">
-          <span class="metric-label">Dimensions</span>
-          <span id="metric-dims" class="metric-value"></span>
-        </div>
-        <div class="metric">
-          <span class="metric-label">Size</span>
-          <span id="metric-size" class="metric-value"></span>
-        </div>
-        <div class="metric">
-          <span class="metric-label">Preflight</span>
-          <span id="metric-preflight" class="metric-value"></span>
-        </div>
-        <div class="metric">
-          <span class="metric-label">Inspect / Clean</span>
-          <span id="metric-time" class="metric-value"></span>
-        </div>
-        <div class="summary-actions">
-          <button id="btn-download" type="button" class="btn btn-primary" disabled>
-            Download Cleaned PNG
-          </button>
-        </div>
-      </div>
-
-      <section class="findings-section" aria-label="Triggered findings">
-        <div id="findings-list" class="findings-list"></div>
-        <p id="findings-clean" class="findings-clean" hidden>
-          No hidden data or container anomalies found.
+    <!-- Section 1: Live Inspector & Sanitizer Tool (Above the Fold) -->
+    <section id="tool" class="hero-section" aria-label="Image Xray live browser tool">
+      <div class="hero-header">
+        <h1 class="hero-title">Image Xray: PNG &amp; JPEG Preflight and Sanitization Engine</h1>
+        <p class="hero-lead">
+          Validate container framing before decoding, inspect hidden <code>alpha == 0</code> RGB payloads and privacy metadata, and export upright 8-bit sRGB pixels or canonical PNG bytes locally in WebAssembly.
         </p>
-      </section>
-
-      <section id="removed-section" class="removed-section" aria-label="Removed categories" hidden>
-        <span class="removed-label">Removed on clean:</span>
-        <div id="removed-list" class="removed-list"></div>
-      </section>
-
-      <div id="reveal-bar" class="reveal-bar" hidden>
-        <label class="toggle-label">
-          <input id="toggle-reveal" type="checkbox" />
-          <span>Reveal Hidden Alpha=0 RGB</span>
-        </label>
-        <span id="reveal-hint" class="reveal-hint">
-          Shows non-premultiplied RGB stored behind alpha = 0 pixels.
-        </span>
+        <div class="trust-strip" aria-label="Engine guarantees">
+          <span class="trust-item"><span class="trust-dot" aria-hidden="true"></span>Pure Rust (MVF)</span>
+          <span class="trust-item">#![forbid(unsafe_code)]</span>
+          <span class="trust-item">~237 KB gzip WASM</span>
+          <span class="trust-item">No SharedArrayBuffer</span>
+          <span class="trust-item">100% Local in Browser</span>
+        </div>
       </div>
 
-      <section class="preview-grid" aria-label="Before and after preview">
-        <figure class="preview-card">
-          <figcaption class="preview-caption">
-            <span>Before</span>
-            <span id="before-meta" class="preview-meta"></span>
-          </figcaption>
-          <div class="preview-stage">
-            <img id="before-img" alt="Original uploaded image preview" />
-            <canvas id="before-canvas" hidden></canvas>
+      <div class="tool-panel">
+        <div class="controls-bar" aria-label="Image input and cleaner mode">
+          <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop a PNG or JPEG file or click to choose">
+            <input id="file-input" type="file" accept="image/png,image/jpeg,.png,.jpg,.jpeg,.jfif,.apng" hidden />
+            <span class="dropzone-main">
+              <svg class="dropzone-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              </svg>
+              <span class="dropzone-primary">Drop PNG or JPEG here, or click to select</span>
+            </span>
+            <span id="file-name" class="dropzone-file">No file leaves this device</span>
           </div>
-        </figure>
 
-        <figure class="preview-card">
-          <figcaption class="preview-caption">
-            <span>After</span>
-            <span id="after-meta" class="preview-meta"></span>
-          </figcaption>
-          <div class="preview-stage">
-            <img id="after-img" alt="Cleaned PNG preview" />
-            <canvas id="after-canvas" hidden></canvas>
-            <div id="after-blocked" class="after-blocked" hidden>
-              Output blocked by fail-closed policy.
+          <div class="toolbar-row">
+            <div class="sample-group" role="group" aria-label="Built-in samples">
+              <button id="btn-sample-alpha" type="button" class="btn btn-secondary">
+                Load Sample: Hidden Alpha PNG
+              </button>
+              <button id="btn-sample-exif" type="button" class="btn btn-secondary">
+                Load Sample: Rotated EXIF JPEG
+              </button>
+            </div>
+
+            <div class="mode-group" role="radiogroup" aria-label="Cleaner mode">
+              <button id="mode-design" type="button" class="mode-btn is-active" data-mode="design_clean" aria-pressed="true">
+                Design Clean
+              </button>
+              <button id="mode-ai" type="button" class="mode-btn" data-mode="ai_safe_export" aria-pressed="false">
+                AI-Safe Export
+              </button>
             </div>
           </div>
-        </figure>
-      </section>
+        </div>
 
-      <details id="json-details" class="json-details">
-        <summary>Raw Report JSON (schema v1.2.0)</summary>
-        <pre id="raw-json" class="raw-json"></pre>
-      </details>
+        <div id="busy-line" class="busy-line" hidden>Processing locally in WebAssembly...</div>
+
+        <section id="error-banner" class="error-banner" role="alert" hidden>
+          <strong id="error-code"></strong>
+          <span id="error-message"></span>
+        </section>
+
+        <section id="workspace" class="workspace" hidden>
+          <div class="summary-bar" aria-label="Summary metrics">
+            <div class="metric">
+              <span class="metric-label">Dimensions</span>
+              <span id="metric-dims" class="metric-value"></span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">Size</span>
+              <span id="metric-size" class="metric-value"></span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">Preflight</span>
+              <span id="metric-preflight" class="metric-value"></span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">Inspect / Clean</span>
+              <span id="metric-time" class="metric-value"></span>
+            </div>
+            <div class="summary-actions">
+              <button id="btn-download" type="button" class="btn btn-primary" disabled>
+                Download Cleaned PNG
+              </button>
+            </div>
+          </div>
+
+          <section class="findings-section" aria-label="Triggered findings">
+            <div id="findings-list" class="findings-list"></div>
+            <p id="findings-clean" class="findings-clean" hidden>
+              No hidden data or container anomalies found.
+            </p>
+          </section>
+
+          <section id="removed-section" class="removed-section" aria-label="Removed categories" hidden>
+            <span class="removed-label">Removed on clean:</span>
+            <div id="removed-list" class="removed-list"></div>
+          </section>
+
+          <div id="reveal-bar" class="reveal-bar" hidden>
+            <label class="toggle-label">
+              <input id="toggle-reveal" type="checkbox" />
+              <span>Reveal Hidden Alpha=0 RGB</span>
+            </label>
+            <span id="reveal-hint" class="reveal-hint">
+              Shows non-premultiplied RGB stored behind alpha = 0 pixels.
+            </span>
+          </div>
+
+          <section class="preview-grid" aria-label="Before and after preview">
+            <figure class="preview-card">
+              <figcaption class="preview-caption">
+                <span>Before</span>
+                <span id="before-meta" class="preview-meta"></span>
+              </figcaption>
+              <div class="preview-stage">
+                <img id="before-img" alt="Original uploaded image preview" />
+                <canvas id="before-canvas" hidden></canvas>
+              </div>
+            </figure>
+
+            <figure class="preview-card">
+              <figcaption class="preview-caption">
+                <span>After</span>
+                <span id="after-meta" class="preview-meta"></span>
+              </figcaption>
+              <div class="preview-stage">
+                <img id="after-img" alt="Cleaned PNG preview" />
+                <canvas id="after-canvas" hidden></canvas>
+                <div id="after-blocked" class="after-blocked" hidden>
+                  Output blocked by fail-closed policy.
+                </div>
+              </div>
+            </figure>
+          </section>
+
+          <details id="json-details" class="json-details">
+            <summary>Raw Report JSON (schema v1.2.0)</summary>
+            <pre id="raw-json" class="raw-json"></pre>
+          </details>
+        </section>
+      </div>
     </section>
 
-    <footer class="footer">
-      <a href="./bench.html">Benchmark</a>
+    <!-- Section 2: Security & Inspection Scope -->
+    <section id="scope" class="section-block" aria-labelledby="scope-heading">
+      <div class="section-header">
+        <span class="section-kicker">Inspection &amp; Guard Coverage</span>
+        <h2 id="scope-heading" class="section-title">What Image Xray Checks and Strips</h2>
+        <p class="section-desc">
+          Every check maps to a stable machine-readable code across native Rust, CLI audit reports, and WebAssembly bindings.
+        </p>
+      </div>
+
+      <div class="scope-grid">
+        <article class="scope-card">
+          <div class="scope-card-head">
+            <svg class="scope-icon is-crimson" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+              <line x1="12" y1="8" x2="12" y2="12" />
+              <line x1="12" y1="16" x2="12.01" y2="16" />
+            </svg>
+            <h3 class="scope-title">Decompression Bombs &amp; IDAT Floods</h3>
+          </div>
+          <p class="scope-body">
+            Verifies IEEE CRC-32 on every PNG chunk, bounds zlib inflation against exact expected scanline bytes, and blocks fragmented 1-byte IDAT slowloris streams before pixel allocation.
+          </p>
+          <span class="scope-codes">PNG_CRC_FAIL, DECOMPRESSION_BOMB, IDAT_FLOOD</span>
+        </article>
+
+        <article class="scope-card">
+          <div class="scope-card-head">
+            <svg class="scope-icon is-amber" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="8" />
+              <line x1="21" y1="21" x2="16.65" y2="16.65" />
+            </svg>
+            <h3 class="scope-title">EXIF IFD Cycles &amp; Trailing Bytes</h3>
+          </div>
+          <p class="scope-body">
+            Walks primary TIFF/EXIF IFD chains with cycle detection, bakes Orientation 2..=8 into upright pixels, and isolates non-zero trailing payloads appended after PNG IEND or JPEG EOI.
+          </p>
+          <span class="scope-codes">EXIF_CYCLE, EXIF_ORIENTATION, TRAILING_BYTES</span>
+        </article>
+
+        <article class="scope-card">
+          <div class="scope-card-head">
+            <svg class="scope-icon is-amber" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="12 2 2 7 12 12 22 7 12 2" />
+              <polyline points="2 17 12 22 22 17" />
+              <polyline points="2 12 12 17 22 12" />
+            </svg>
+            <h3 class="scope-title">Hidden Alpha=0 RGB Data</h3>
+          </div>
+          <p class="scope-body">
+            Decodes non-premultiplied RGBA including PNG tRNS entries to measure concealed RGB behind fully transparent pixels, then scrubs alpha=0 RGB with a 2-px ping-pong edge bleed.
+          </p>
+          <span class="scope-codes">HIDDEN_ALPHA_RGB</span>
+        </article>
+
+        <article class="scope-card">
+          <div class="scope-card-head">
+            <svg class="scope-icon is-emerald" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+              <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+            </svg>
+            <h3 class="scope-title">Privacy Metadata Categories</h3>
+          </div>
+          <p class="scope-body">
+            Detects EXIF, IFD0 GPS pointer (0x8825), text/comment chunks, XMP/IPTC markers, and embedded thumbnails at header level without inflating compressed text chunks, and strips all of them on clean.
+          </p>
+          <span class="scope-codes">PRIVACY_METADATA_PRESENT, removed_categories</span>
+        </article>
+
+        <article class="scope-card">
+          <div class="scope-card-head">
+            <svg class="scope-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" />
+              <path d="M12 3a9 9 0 0 1 0 18" />
+              <line x1="12" y1="3" x2="12" y2="21" />
+            </svg>
+            <h3 class="scope-title">Color Profile &amp; cICP Conflicts</h3>
+          </div>
+          <p class="scope-body">
+            Applies W3C PNG Third Edition precedence (cICP, iCCP, sRGB, gAMA+cHRM), flags conflicting chunks, converts SDR profiles to 8-bit sRGB via moxcms, and fails closed on HDR PQ/HLG in cleaners.
+          </p>
+          <span class="scope-codes">CONFLICTING_COLOR_CHUNKS, NON_SRGB_ICC, UNSUPPORTED_HDR_TRANSFER</span>
+        </article>
+
+        <article class="scope-card">
+          <div class="scope-card-head">
+            <svg class="scope-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="4" y="4" width="16" height="16" rx="2" />
+              <rect x="9" y="9" width="6" height="6" />
+              <line x1="9" y1="1" x2="9" y2="4" />
+              <line x1="15" y1="1" x2="15" y2="4" />
+              <line x1="9" y1="20" x2="9" y2="23" />
+              <line x1="15" y1="20" x2="15" y2="23" />
+            </svg>
+            <h3 class="scope-title">Resource &amp; Memory Budgeting</h3>
+          </div>
+          <p class="scope-body">
+            Computes checked pixel counts and conservative peak-memory estimates during Stage 0, enforcing file size, pixel count, per-axis width/height, aspect ratio, and progressive JPEG scan ceilings.
+          </p>
+          <span class="scope-codes">ESTIMATED_MEMORY_EXCEEDED, PIXELS_EXCEEDED, DIM_EXCEEDED</span>
+        </article>
+      </div>
+
+      <div class="boundary-box" aria-label="Scope boundaries">
+        <div class="boundary-head">
+          <svg class="scope-icon is-amber" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="10" />
+            <line x1="12" y1="8" x2="12" y2="12" />
+            <line x1="12" y1="16" x2="12.01" y2="16" />
+          </svg>
+          <h3>Explicit Scope Boundaries</h3>
+        </div>
+        <div class="boundary-grid">
+          <div class="boundary-col">
+            <h4 class="is-in">In Scope</h4>
+            <ul class="boundary-list">
+              <li>Deterministic PNG and JPEG container validation and zero-decode preflight gating.</li>
+              <li>Privacy category detection, hidden <code>alpha == 0</code> RGB forensics, and EXIF/ICC normalization to 8-bit sRGB.</li>
+              <li>Canonical PNG export and self-describing raw RGB/RGBA pixel export with 100% pass-2 idempotence.</li>
+            </ul>
+          </div>
+          <div class="boundary-col">
+            <h4 class="is-out">Out of Scope</h4>
+            <ul class="boundary-list">
+              <li>Does <strong>not</strong> perform lossy compression (WebP, AVIF, MozJPEG). Pair <code>clean_raw_pixels()</code> with your downstream encoder.</li>
+              <li>Does <strong>not</strong> tone-map HDR transfers (<code>PQ=16</code> / <code>HLG=18</code> fail closed during sanitization while remaining inspectable).</li>
+              <li>Does <strong>not</strong> claim to detect arbitrary malware, non-container polyglots, or statistical steganography.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 3: Architecture & Integration -->
+    <section id="architecture" class="section-block" aria-labelledby="arch-heading">
+      <div class="section-header">
+        <span class="section-kicker">3-Stage Pipeline &amp; Raw Pixel Handoff</span>
+        <h2 id="arch-heading" class="section-title">Architecture and JavaScript Integration</h2>
+        <p class="section-desc">
+          Run zero-decode <code>preflight()</code> before allocating a pixel buffer, then call <code>clean_raw_pixels()</code> to hand sanitized 8-bit sRGB bytes straight to a downstream encoder without an intermediate PNG re-encode.
+        </p>
+      </div>
+
+      <figure class="arch-diagram-frame">
+        <img
+          src="./image-xray-pipeline.svg"
+          width="960"
+          height="232"
+          alt="Image Xray checks PNG and JPEG input through Stage 0 preflight, Stage 1 pixel inspection, and Stage 2 deterministic sanitization."
+        />
+        <figcaption class="arch-caption">
+          Stage 0 runs without decoding pixels and fails closed on bombs, malformed CRC-32 chunks, EXIF cycles, or memory overruns. Stage 1 audits non-premultiplied RGBA channels. Stage 2 exports canonical PNG or raw sRGB pixels.
+        </figcaption>
+      </figure>
+
+      <div class="code-card">
+        <div class="code-card-head">
+          <span class="code-lang">JavaScript / WebAssembly (mvf-wasm)</span>
+          <button id="btn-copy-snippet" type="button" class="copy-btn">Copy snippet</button>
+        </div>
+        <pre id="arch-code" class="code-block"><code>import init, { preflight, clean_raw_pixels } from "./pkg/mvf_wasm.js";
+
+await init();
+
+// 1. Zero-decode Stage 0 preflight check (allocates no pixel buffer)
+const pre = preflight(fileBytes, {
+  filename: file.name,
+  expectedMime: file.type,
+  maxWidth: 8192,
+  maxHeight: 8192,
+  maxEstimatedPeakBytes: 256 * 1024 * 1024,
+});
+console.log(pre.schema_version, pre.structural.resources, pre.findings);
+
+// 2. Sanitize to upright 8-bit sRGB raw pixels and hand off to a downstream encoder
+const handle = clean_raw_pixels(fileBytes, {
+  mode: "design_clean", // or "ai_safe_export"
+  maxLongEdge: 2048,
+});
+
+let pixels;
+let meta;
+try {
+  meta = {
+    width: handle.width,
+    height: handle.height,
+    stride: handle.stride,
+    channels: handle.channels, // 3 (RGB) or 4 (RGBA)
+    alphaMode: handle.alpha_mode, // "opaque" or "straight"
+    colorSpace: handle.color_space, // "sRGB"
+    exifApplied: handle.exif_applied,
+    report: handle.report(),
+  };
+  // Transfers pixel bytes into a detached JS Uint8Array outside WASM linear memory
+  pixels = handle.take_pixels();
+} finally {
+  handle.free();
+}
+
+// Pass `pixels` and `meta` into your WebP, AVIF, JPEG, PNG, or Canvas encoder</code></pre>
+      </div>
+    </section>
+
+    <!-- Section 4: Verified Benchmarks -->
+    <section id="benchmarks" class="section-block" aria-labelledby="bench-heading">
+      <div class="section-header">
+        <span class="section-kicker">Measured Results (v1.2.0)</span>
+        <h2 id="bench-heading" class="section-title">Verified Native and Browser WASM Benchmarks</h2>
+        <p class="section-desc">
+          Gate 3B isolated native audit across 1,167 files (800 cleaned, 84 guard-rejected, 283 decode/corrupt errors) and single-worker browser WebAssembly timings without <code>SharedArrayBuffer</code>.
+        </p>
+      </div>
+
+      <div class="stat-strip" aria-label="Gate 3B native audit summary">
+        <div class="stat-tile">
+          <span class="stat-label">Gate 3B Corpus</span>
+          <span class="stat-value">1,167 files</span>
+          <span class="stat-sub">800 clean / 84 reject / 283 err</span>
+        </div>
+        <div class="stat-tile">
+          <span class="stat-label">Crashes &amp; Timeouts</span>
+          <span class="stat-value is-emerald">0</span>
+          <span class="stat-sub">4 isolated worker processes</span>
+        </div>
+        <div class="stat-tile">
+          <span class="stat-label">Pass-2 Idempotence</span>
+          <span class="stat-value is-emerald">100.00%</span>
+          <span class="stat-sub">design_clean &amp; ai_safe_export</span>
+        </div>
+        <div class="stat-tile">
+          <span class="stat-label">Native Throughput / RSS</span>
+          <span class="stat-value">113.70 ms/MP</span>
+          <span class="stat-sub">real_camera_jpg | 278.60 MB RSS</span>
+        </div>
+      </div>
+
+      <div class="bench-table-wrap">
+        <table class="bench-table" aria-label="Single-worker browser WebAssembly benchmark table">
+          <thead>
+            <tr>
+              <th>Desktop Fixture (Win 11, Ryzen 3 3200G, Chrome)</th>
+              <th>Stage</th>
+              <th class="num">Wall Time (ms)</th>
+              <th class="num">ms / MP</th>
+              <th class="num">Peak WASM (MB)</th>
+              <th>Output Detail</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>8 MP RGBA (3840x2160, 8.29 MP, 31.65 MB in)</td>
+              <td>preflight</td>
+              <td class="num">66.80</td>
+              <td class="num">8.05</td>
+              <td class="num">32.94</td>
+              <td>Zero-decode structural check</td>
+            </tr>
+            <tr>
+              <td>8 MP RGBA (3840x2160, 8.29 MP, 31.65 MB in)</td>
+              <td>inspect</td>
+              <td class="num">153.30</td>
+              <td class="num">18.48</td>
+              <td class="num">96.81</td>
+              <td>Pixel &amp; alpha diagnostics</td>
+            </tr>
+            <tr>
+              <td>8 MP RGBA (3840x2160, 8.29 MP, 31.65 MB in)</td>
+              <td>clean_raw_pixels</td>
+              <td class="num">1981.70</td>
+              <td class="num">238.92</td>
+              <td class="num">176.06</td>
+              <td>31.64 MB raw RGBA out</td>
+            </tr>
+            <tr>
+              <td>8 MP RGBA (3840x2160, 8.29 MP, 31.65 MB in)</td>
+              <td>design_clean</td>
+              <td class="num">1989.10</td>
+              <td class="num">239.81</td>
+              <td class="num">176.06</td>
+              <td>0.27 MB PNG out</td>
+            </tr>
+            <tr>
+              <td>16 MP RGBA (4000x4000, 16.00 MP, 61.04 MB in)*</td>
+              <td>preflight</td>
+              <td class="num">103.60</td>
+              <td class="num">6.47</td>
+              <td class="num">176.06*</td>
+              <td>Zero-decode structural check</td>
+            </tr>
+            <tr>
+              <td>16 MP RGBA (4000x4000, 16.00 MP, 61.04 MB in)*</td>
+              <td>inspect</td>
+              <td class="num">238.10</td>
+              <td class="num">14.88</td>
+              <td class="num">237.13</td>
+              <td>Pixel &amp; alpha diagnostics</td>
+            </tr>
+            <tr>
+              <td>16 MP RGBA (4000x4000, 16.00 MP, 61.04 MB in)*</td>
+              <td>clean_raw_pixels</td>
+              <td class="num">3452.20</td>
+              <td class="num">215.76</td>
+              <td class="num">359.25</td>
+              <td>61.04 MB raw RGBA out</td>
+            </tr>
+            <tr>
+              <td>16 MP RGBA (4000x4000, 16.00 MP, 61.04 MB in)*</td>
+              <td>design_clean</td>
+              <td class="num">3781.50</td>
+              <td class="num">236.34</td>
+              <td class="num">420.31</td>
+              <td>0.52 MB PNG out</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <ul class="bench-notes">
+        <li>* The 16 MP run executed in the same Web Worker immediately after the 8 MP run; 176.06 MB reflects the retained WASM linear memory high-water mark (linear memory grows on demand and only releases when the worker terminates).</li>
+        <li>The 31.65 MB and 61.04 MB uncompressed stored-block synthetic RGBA PNG fixtures represent worst-case input weight compared to typical 2-6 MB camera JPEGs.</li>
+        <li>Mobile (real device): measure directly on your target handset using the standalone single-worker benchmark harness.</li>
+      </ul>
+
+      <div class="bench-cta-row">
+        <p class="bench-cta-text">
+          Test 8 MP synthetic, 16 MP synthetic, or your own PNG/JPEG files in an isolated single Web Worker on your hardware.
+        </p>
+        <a href="./bench.html" class="btn btn-primary">Open Browser Benchmark Harness</a>
+      </div>
+    </section>
+
+    <!-- Section 5: Developer FAQ -->
+    <section id="faq" class="section-block" aria-labelledby="faq-heading">
+      <div class="section-header">
+        <span class="section-kicker">Technical FAQ</span>
+        <h2 id="faq-heading" class="section-title">Engineering Questions</h2>
+      </div>
+
+      <div class="faq-list">
+        <details class="faq-item">
+          <summary>Does Image Xray require SharedArrayBuffer or COOP/COEP headers?</summary>
+          <div class="faq-answer">
+            <p>
+              No. <code>mvf-wasm</code> compiles as a single-threaded <code>wasm32-unknown-unknown</code> module and runs inside a standard Web Worker. It works on static hosts including GitHub Pages, iframes, and standard CDNs without cross-origin isolation headers.
+            </p>
+          </div>
+        </details>
+
+        <details class="faq-item">
+          <summary>How much memory does zero-decode preflight() allocate?</summary>
+          <div class="faq-answer">
+            <p>
+              <code>preflight()</code> never allocates a decoded pixel buffer. On a fresh worker inspecting a 31.65 MB uncompressed 8 MP synthetic RGBA PNG, total WASM linear memory peaked at 32.94 MB (essentially the input byte buffer plus small streaming scan buffers), while running in 66.80 ms.
+            </p>
+          </div>
+        </details>
+
+        <details class="faq-item">
+          <summary>Does design_clean alter semi-transparent pixels?</summary>
+          <div class="faq-answer">
+            <p>
+              No. Pixels with <code>alpha</code> in <code>1..=254</code> (and opaque <code>255</code>) keep their exact sRGB color and alpha values. Only fully transparent pixels (<code>alpha == 0</code>) have their hidden RGB values scrubbed and replaced via a symmetric two-pass 2-px ping-pong 8-connected edge bleed to prevent dark halos during downstream resizing.
+            </p>
+          </div>
+        </details>
+
+        <details class="faq-item">
+          <summary>Why normalize colors to 8-bit sRGB with moxcms instead of copying raw iCCP chunks?</summary>
+          <div class="faq-answer">
+            <p>
+              Raw ICC profiles can contain arbitrary metadata strings, proprietary tags, conflicting color chunks, or parser edge cases across downstream viewers and VLM vision encoders. Baking SDR profiles to canonical 8-bit sRGB via <code>moxcms</code> guarantees consistent color output while stripping the embedded profile bytes completely.
+            </p>
+          </div>
+        </details>
+
+        <details class="faq-item">
+          <summary>Why is the default pixel ceiling 16 MP instead of 50 MP?</summary>
+          <div class="faq-answer">
+            <p>
+              A 50 MP decoded RGBA buffer requires 200 MB for a single copy, and scratch buffers during bleed and encoding easily push a browser tab past 600-800 MB, causing silent OOM kills in mobile Safari and Android WebViews. The 16 MP default keeps single-worker WASM peak memory bounded while still letting callers raise or lower <code>maxPixels</code> and <code>maxEstimatedPeakBytes</code> explicitly per environment.
+            </p>
+          </div>
+        </details>
+
+        <details class="faq-item">
+          <summary>How does Image Xray pair with downstream encoders like MozJPEG, WebP, or AVIF?</summary>
+          <div class="faq-answer">
+            <p>
+              Call <code>preflight()</code> to enforce limits before decoding, then call <code>clean_raw_pixels()</code> to obtain a detached <code>Uint8Array</code> of upright 8-bit sRGB RGB or RGBA pixels along with width, height, stride, and alpha metadata. Pass that buffer straight into your MozJPEG, WebP, or AVIF encoder without paying for an intermediate PNG encode and re-decode.
+            </p>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <!-- Section 6: Changelog & Roadmap -->
+    <section id="roadmap" class="section-block" aria-labelledby="roadmap-heading">
+      <div class="section-header">
+        <span class="section-kicker">Release History &amp; Next Work</span>
+        <h2 id="roadmap-heading" class="section-title">Changelog and Roadmap</h2>
+      </div>
+
+      <div class="roadmap-list">
+        <article class="roadmap-item">
+          <div class="roadmap-head">
+            <span class="roadmap-version">v1.1.1</span>
+            <span class="roadmap-status">Verified Baseline</span>
+          </div>
+          <ul class="roadmap-points">
+            <li>Pure-Rust <code>#![forbid(unsafe_code)]</code> core and Stage 0 container guards.</li>
+            <li>W3C PNG Third Edition color precedence, fail-closed HDR gate, and <code>moxcms</code> sRGB baking.</li>
+            <li>Bit-exact idempotent <code>design_clean</code> and <code>ai_safe_export</code> verified across 1,167 files.</li>
+          </ul>
+        </article>
+
+        <article class="roadmap-item">
+          <div class="roadmap-head">
+            <span class="roadmap-version">v1.2.0</span>
+            <span class="roadmap-status is-current">Current Release</span>
+          </div>
+          <ul class="roadmap-points">
+            <li>Versioned three-phase report (<code>schema_version: "1.2.0"</code>) with stable finding codes.</li>
+            <li>Zero-decode <code>preflight()</code>, header-only privacy detection, and checked peak-memory caps.</li>
+            <li><code>clean_raw_pixels()</code> raw pixel export, native-vs-WASM parity CI, and browser benchmark harness.</li>
+          </ul>
+        </article>
+
+        <article class="roadmap-item">
+          <div class="roadmap-head">
+            <span class="roadmap-version">Next Milestones</span>
+            <span class="roadmap-status is-next">Planned</span>
+          </div>
+          <ul class="roadmap-points">
+            <li>Publish crates to <code>crates.io</code> and prebuilt WASM packages to <code>npm</code>.</li>
+            <li>Ship published JSON Schema for the v1.2.0 three-phase report format.</li>
+            <li>Continuous CI fuzzing and optional canonical Display P3 <code>cICP</code> export mode.</li>
+          </ul>
+        </article>
+      </div>
+    </section>
+
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <span>Image Xray (MVF engine v1.2.0) - Dual-licensed MIT / Apache-2.0</span>
+        <div class="footer-links">
+          <a href="#tool">Live Tool</a>
+          <a href="./bench.html">Bench Harness</a>
+          <a href="https://github.com/imagecompressorjs/image-xray" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="https://github.com/imagecompressorjs/image-xray/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Full Changelog</a>
+        </div>
+      </div>
     </footer>
   </main>
 
   <script type="module" src="./app.js"></script>
+  <script>
+    (function () {
+      var btn = document.getElementById("btn-copy-snippet");
+      var codeEl = document.getElementById("arch-code");
+      if (!btn || !codeEl || !navigator.clipboard) {
+        return;
+      }
+      btn.addEventListener("click", function () {
+        navigator.clipboard.writeText(codeEl.textContent || "").then(function () {
+          btn.textContent = "Copied";
+          setTimeout(function () {
+            btn.textContent = "Copy snippet";
+          }, 1600);
+        }).catch(function () {
+          btn.textContent = "Copy failed";
+        });
+      });
+    })();
+  </script>
 </body>
 </html>

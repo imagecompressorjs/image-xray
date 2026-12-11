@@ -1,12 +1,36 @@
-# `mvf`: Image Preflight Inspection & Deterministic Sanitization Engine
+# Image Xray: PNG/JPEG Preflight and Sanitization
 
-`mvf` (repository `image-xray`, maintained under `imagecompressorjs`) is a standalone pure-Rust and WebAssembly preflight inspection and sanitization engine designed to sit in front of image compressors, editors, and AI pipelines. It inspects container framing, strips privacy metadata and hidden `alpha == 0` RGB payloads, normalizes EXIF orientation and color spaces to 8-bit sRGB, and exports either canonical PNG bytes or self-describing raw pixels without performing lossy compression itself.
+**Image Xray** is a PNG and JPEG preflight inspection, container forensics, and deterministic sanitization toolkit powered by **MVF**, a pure-Rust (`#![forbid(unsafe_code)]`) engine targeting both native binaries and single-threaded WebAssembly. It is built for browser image compressors, design and print tools, and VLM/AI intake pipelines that need bounded-memory validation and clean sRGB pixel output before downstream encoding or inference.
 
-Live browser testbench (GitHub Pages): `https://imagecompressorjs.github.io/image-xray/`
+- Live browser testbench: [https://imagecompressorjs.github.io/image-xray/](https://imagecompressorjs.github.io/image-xray/)
+- Single-worker browser benchmark: [https://imagecompressorjs.github.io/image-xray/bench.html](https://imagecompressorjs.github.io/image-xray/bench.html)
+
+## What It Does / What It Does Not Do
+
+**What it does:**
+- Performs deterministic Stage 0 structural validation for PNG and JPEG containers (strict IEEE CRC-32, bounded zlib inflation, IDAT flood limits, cycle-safe EXIF/TIFF IFD scanning, dimension/pixel/aspect-ratio/memory ceilings, and format mismatch checks).
+- Runs Stage 1 pixel and alpha inspection, detecting hidden RGB payloads stored behind `alpha == 0` pixels and privacy metadata categories (`exif`, `gps`, `icc_profile`, `text_chunks`, `xmp_or_iptc`, `embedded_thumbnail`, `trailing_bytes`).
+- Executes Stage 2 deterministic sanitization: strips metadata and trailing bytes, bakes EXIF orientation upright, converts ICC/color-chunk profiles to 8-bit sRGB via `moxcms`, scrubs `alpha == 0` RGB with a 2-px ping-pong edge bleed (or flattens to opaque RGB for AI intake), and exports either raw pixels or canonical PNG bytes.
+
+**What it does not do:**
+- Does **not** perform lossy compression (WebP, AVIF, MozJPEG). Hand sanitized raw pixels from `clean_raw_pixels()` to your downstream encoder.
+- Does **not** tone-map HDR (`PQ=16` / `HLG=18` transfers fail closed on clean while remaining inspectable).
+- Does **not** claim to detect arbitrary malware, polyglot exploits outside container framing, or all steganography.
+
+## 3-Stage Intake Pipeline
+
+```mermaid
+flowchart LR
+    A["Input Bytes (PNG / JPEG)"] --> B["Stage 0: preflight()<br/>Zero-Decode Guard &amp; Limits"]
+    B --> C["Stage 1: inspect()<br/>Pixel &amp; Alpha Forensics"]
+    C --> D["Stage 2: clean_raw_pixels() / design_clean() / ai_safe_export()<br/>sRGB + Clean Output"]
+```
+
+`preflight()` can run independently before decoding pixels to reject oversized inputs, bombs, or memory overruns; try the full pipeline locally in your browser at [https://imagecompressorjs.github.io/image-xray/](https://imagecompressorjs.github.io/image-xray/).
 
 ## JavaScript / WebAssembly Usage (`mvf-wasm`)
 
-Use `preflight()` to reject bombs, unsupported formats, or memory overruns before decoding, then call `clean_raw_pixels()` to hand sanitized, upright sRGB pixels directly to a downstream WebP/AVIF/JPEG/PNG encoder without an intermediate PNG re-encode.
+Use `preflight()` to reject bombs, unsupported formats, or memory overruns before decoding, then call `clean_raw_pixels()` to pass sanitized, upright 8-bit sRGB pixels directly to a downstream WebP, AVIF, JPEG, or PNG encoder without an intermediate PNG re-encode.
 
 ```js
 import init, { preflight, clean_raw_pixels } from "./pkg/mvf_wasm.js";
@@ -55,7 +79,7 @@ try {
 
 - **`crates/mvf-core`** (`#![forbid(unsafe_code)]`, zero OS calls, `wasm32-unknown-unknown` ready):
   - **Stage 0 Preflight (`stage0.rs`, `exif.rs`)**: Zero-decode PNG and JPEG container scanner with checked arithmetic, strict CRC-32 verification, bounded streaming `miniz_oxide` IDAT inflate-bomb defense, anti-slowloris 1-byte IDAT flood guard, magic-byte sniffing (`webp`, `gif`, `pdf`, `svg`), `FORMAT_MISMATCH` checks, checked `ResourceEstimate` peak-memory gating, cycle-safe primary-chain TIFF/EXIF parser with IFD0 GPS tag (`0x8825`) and thumbnail presence detection, header-only XMP/IPTC detection without zlib inflation, and trailing-byte isolation.
-  - **Stage 1 Pixel Inspection (`decode.rs`, `transform.rs`)**: Straight non-premultiplied 8-bit RGBA decode across PNG Color Types 0/2/3/4/6 and 1/2/4/8/16-bit depths (with exact deterministic integer 16-bit rounding and `tRNS` hidden RGB preservation), safe `zune-jpeg` CMYK/YCCK handling, and alpha diagnostics (`zero_alpha_pixel_count`, `zero_alpha_non_uniform_rgb_pct`, `semi_transparent_pixel_count`).
+  - **Stage 1 Pixel Inspection (`decode.rs`, `transform.rs`)**: Straight non-premultiplied 8-bit RGBA decode across PNG Color Types 0/2/3/4/6 and 1/2/4/8/16-bit depths (with deterministic integer 16-bit rounding and `tRNS` hidden RGB preservation), safe `zune-jpeg` CMYK/YCCK handling, and alpha diagnostics (`zero_alpha_pixel_count`, `zero_alpha_non_uniform_rgb_pct`, `semi_transparent_pixel_count`).
   - **Color Management (`color.rs`)**: W3C PNG Third Edition precedence (`cICP -> iCCP -> sRGB -> gAMA+cHRM -> untagged sRGB`), fail-closed HDR (`PQ=16` / `HLG=18` in `cICP` or ICC `cicp` tag) in cleaners while still inspectable in `preflight()`/`inspect()`, factual color conflict detection without false alarms on benign `sRGB + gAMA 45455`, zero-drift sRGB identity bypass, and `moxcms 0.9.2` RGB-only baking.
   - **Stage 2 Sanitization (`transform.rs`, `encode.rs`, `lib.rs`)**:
     - `clean_raw_pixels`: Self-describing raw 8-bit sRGB pixel export (`DesignClean` or `AiSafeExport`) with alpha-weighted exact integer area-averaging for RGBA downscaling before 2-px ping-pong edge bleed, skipping PNG encoding entirely.
@@ -94,16 +118,39 @@ All `MvfError::code()` values and `InspectReport.findings[].code` entries share 
 | `NON_SRGB_ICC` | `info` | Embedded non-sRGB ICC profile detected; converted to 8-bit sRGB on sanitization. |
 | `PRIVACY_METADATA_PRESENT` | `info` | Header-level EXIF, GPS tag (`0x8825`), text/comment, XMP/IPTC, or embedded thumbnail detected. |
 
-## Verified Gate 3B Benchmark (`mvf-core` v1.1.1)
+## Verified Benchmarks
+
+### Gate 3B Native Audit (`mvf-core` v1.2.0, 1,167 files, 4 workers)
 
 | Metric | Observed Result |
 | :--- | :--- |
 | Total Files Audited | 1,167 |
-| Panics / Crashes / OOMs | 0 |
-| Timeouts | 0 |
+| Cleaned | 800 |
+| Guard-Rejected | 84 |
+| Decode / Corrupt Errors | 283 |
+| Crashes / Panics / Timeouts | 0 |
 | Pass-2 Bit-Exact Idempotence (`design_clean` & `ai_safe_export`) | 100.00% |
-| Single-Pass `design_clean` Median Throughput (Real Camera JPEGs) | 109.22 ms/MP |
-| Global Peak Worker RSS | 272.80 MB |
+| Single-Pass `design_clean` Median (`real_camera_jpg`) | 113.70 ms/MP |
+| Global Peak Worker RSS | 278.60 MB |
+
+### Single-Worker Browser WASM (`docs/bench.html`)
+
+Measured in a single Web Worker without `SharedArrayBuffer` on Desktop (Windows 11, AMD Ryzen 3 3200G, Chrome).
+
+| Input Fixture | Stage | Wall Time | Throughput | Peak WASM Linear Memory | Output Detail |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| 8 MP Synthetic RGBA (`3840x2160`, 8.29 MP, 31.65 MB input) | `preflight` | 66.80 ms | 8.05 ms/MP | 32.94 MB | Zero-decode structural check |
+| 8 MP Synthetic RGBA (`3840x2160`, 8.29 MP, 31.65 MB input) | `inspect` | 153.30 ms | 18.48 ms/MP | 96.81 MB | Full pixel & alpha diagnostics |
+| 8 MP Synthetic RGBA (`3840x2160`, 8.29 MP, 31.65 MB input) | `clean_raw_pixels` | 1981.70 ms | 238.92 ms/MP | 176.06 MB | 31.64 MB raw RGBA out |
+| 8 MP Synthetic RGBA (`3840x2160`, 8.29 MP, 31.65 MB input) | `design_clean` | 1989.10 ms | 239.81 ms/MP | 176.06 MB | 0.27 MB PNG out |
+| 16 MP Synthetic RGBA (`4000x4000`, 16.00 MP, 61.04 MB input, same worker after 8 MP) | `preflight` | 103.60 ms | 6.47 ms/MP | 176.06 MB* | Zero-decode structural check |
+| 16 MP Synthetic RGBA (`4000x4000`, 16.00 MP, 61.04 MB input, same worker after 8 MP) | `inspect` | 238.10 ms | 14.88 ms/MP | 237.13 MB | Full pixel & alpha diagnostics |
+| 16 MP Synthetic RGBA (`4000x4000`, 16.00 MP, 61.04 MB input, same worker after 8 MP) | `clean_raw_pixels` | 3452.20 ms | 215.76 ms/MP | 359.25 MB | 61.04 MB raw RGBA out |
+| 16 MP Synthetic RGBA (`4000x4000`, 16.00 MP, 61.04 MB input, same worker after 8 MP) | `design_clean` | 3781.50 ms | 236.34 ms/MP | 420.31 MB | 0.52 MB PNG out |
+
+- \* The 16 MP `preflight` peak (`176.06 MB`) carries the linear memory high-water mark from the prior 8 MP run in the same worker; WebAssembly linear memory grows on demand and does not shrink until the worker terminates.
+- The 31.65 MB and 61.04 MB stored-block synthetic RGBA PNG fixtures represent worst-case uncompressed input weight compared to typical 2-6 MB camera JPEGs.
+- **Mobile (real device):** run locally via [bench.html](https://imagecompressorjs.github.io/image-xray/bench.html).
 
 ### Reproducing the Gate 3B Benchmark Locally
 
@@ -124,19 +171,6 @@ tar -xzf /tmp/PngSuite.tgz -C /tmp/pngsuite
   --timeout-secs 30 \
   --out-dir ./mvf_out
 ```
-
-## Single-Worker Browser WASM Benchmark (`docs/bench.html`)
-
-Run `docs/bench.html` locally or on GitHub Pages to measure `preflight`, `inspect`, `clean_raw_pixels` (with `take_pixels()` + `.free()`), and `design_clean` inside a single Web Worker with exact WASM linear memory tracking (`memory.buffer.byteLength`).
-
-> Status: Pending real-device measurements after v1.2.0 deployment. Populate the cells below using the output table from `docs/bench.html`.
-
-| Device / Browser | Input Fixture | `preflight` (ms) | `inspect` (ms) | `clean_raw_pixels` (ms) | `design_clean` (ms) | Peak WASM Linear Memory (MB) |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| Desktop (TBD) | 8 MP (`3840x2160` RGBA PNG) | TBD | TBD | TBD | TBD | TBD |
-| Desktop (TBD) | 16 MP (`4000x4000` RGBA PNG) | TBD | TBD | TBD | TBD | TBD |
-| Mobile (TBD) | 8 MP (`3840x2160` RGBA PNG) | TBD | TBD | TBD | TBD | TBD |
-| Mobile (TBD) | 16 MP (`4000x4000` RGBA PNG) | TBD | TBD | TBD | TBD | TBD |
 
 ## Build & Cross-Target Verification Commands
 

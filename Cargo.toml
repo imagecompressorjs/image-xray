@@ -12,7 +12,8 @@ edition = "2021"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 authors = ["MVF Contributors"]
-repository = "https://github.com/OWNER/mvf"
+repository = "https://github.com/imagecompressorjs/image-xray"
+homepage = "https://imagecompressorjs.github.io/image-xray/"
 
 [profile.release]
 opt-level = 3

@@ -231,6 +231,28 @@ function renderRemovedCategories(sanitization) {
   }
 }
 
+function triggerPreviewScan() {
+  if (
+    window.matchMedia &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  ) {
+    return;
+  }
+  const stages = els.workspace.querySelectorAll(".preview-stage");
+  for (const stage of stages) {
+    stage.classList.remove("is-scanning");
+    void stage.offsetWidth;
+    stage.classList.add("is-scanning");
+    stage.addEventListener(
+      "animationend",
+      () => {
+        stage.classList.remove("is-scanning");
+      },
+      { once: true }
+    );
+  }
+}
+
 function renderResult(msg) {
   state.report = msg.report;
   state.cleanedBytes = msg.cleanedBytes || null;
@@ -289,6 +311,7 @@ function renderResult(msg) {
   els.rawJson.textContent = JSON.stringify(state.report, null, 2);
 
   setStandardPreviews();
+  triggerPreviewScan();
   if (showReveal && els.toggleReveal.checked) {
     requestRevealBuffers();
   }

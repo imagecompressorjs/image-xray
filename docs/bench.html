@@ -4,18 +4,38 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Image Xray Benchmark: Single-Worker WASM Timing &amp; Memory</title>
-  <meta name="description" content="Measure Image Xray single-worker WebAssembly latency and linear memory across preflight, inspect, clean_raw_pixels, and design_clean on 8 MP, 16 MP, or custom PNG and JPEG files." />
-  <meta name="theme-color" content="#0B1120" />
+  <meta name="description" content="Measure Image Xray single-worker WebAssembly latency and linear memory across preflight, inspect, clean_raw_pixels, and design_clean on 8 MP Opaque Photo JPEG, 8 MP RGBA, 16 MP RGBA, or custom files." />
+  <meta id="meta-theme-color" name="theme-color" content="#FAFAF7" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="canonical" href="https://imagecompressorjs.github.io/image-xray/bench.html" />
   <meta property="og:title" content="Image Xray Benchmark: Single-Worker WASM Timing &amp; Memory" />
-  <meta property="og:description" content="Run deterministic 8 MP and 16 MP synthetic RGBA PNG or custom file benchmarks locally inside a single Web Worker with exact WASM linear memory tracking." />
+  <meta property="og:description" content="Run deterministic 8 MP Opaque Photo JPEG, 8 MP RGBA, 16 MP RGBA, or custom file benchmarks locally inside a single Web Worker with exact WASM linear memory tracking." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://imagecompressorjs.github.io/image-xray/bench.html" />
   <meta property="og:site_name" content="Image Xray" />
   <meta name="twitter:card" content="summary" />
   <meta name="twitter:title" content="Image Xray Benchmark: Single-Worker WASM Timing &amp; Memory" />
   <meta name="twitter:description" content="Measure single-worker WebAssembly latency and peak linear memory for preflight, inspect, clean_raw_pixels, and design_clean locally." />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("xray-theme");
+        var root = document.documentElement;
+        if (saved === "light" || saved === "dark") {
+          root.setAttribute("data-theme", saved);
+        }
+        var isDark =
+          saved === "dark" ||
+          (!saved &&
+            window.matchMedia &&
+            window.matchMedia("(prefers-color-scheme: dark)").matches);
+        var meta = document.getElementById("meta-theme-color");
+        if (meta) {
+          meta.setAttribute("content", isDark ? "#0D0F12" : "#FAFAF7");
+        }
+      } catch (_e) {}
+    })();
+  </script>
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
@@ -23,21 +43,20 @@
     <div class="top-nav-inner">
       <a class="brand-link" href="./index.html" aria-label="Image Xray home">
         <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-          <path d="M9 12l2 2 4-4" />
+          <path d="M4 8V4h4" />
+          <path d="M20 8V4h-4" />
+          <path d="M4 16v4h4" />
+          <path d="M20 16v4h-4" />
+          <line x1="7" y1="12" x2="17" y2="12" />
         </svg>
         <span class="brand-name">Image Xray</span>
-        <span class="brand-version">v1.2.0</span>
+        <span class="brand-version">v1.2.1</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary navigation">
         <a class="nav-link" href="./index.html#tool">Live Tool</a>
-        <a class="nav-link" href="./index.html#scope">Scope</a>
-        <a class="nav-link" href="./index.html#architecture">Architecture</a>
-        <a class="nav-link" href="./index.html#benchmarks">Benchmarks</a>
-        <a class="nav-link" href="./index.html#faq">FAQ</a>
-        <a class="nav-link" href="./index.html#roadmap">Changelog</a>
-        <a class="nav-link is-active" href="./bench.html">Bench Harness</a>
+        <a class="nav-link" href="./index.html#quickstart">Quick Start</a>
+        <a class="nav-link is-active" href="./bench.html">Benchmarks</a>
         <a class="nav-link nav-link-external" href="https://github.com/imagecompressorjs/image-xray" target="_blank" rel="noopener noreferrer">
           <span>GitHub</span>
           <svg class="nav-ext-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -46,6 +65,9 @@
             <line x1="10" y1="14" x2="21" y2="3" />
           </svg>
         </a>
+        <button id="theme-toggle" type="button" class="theme-toggle" aria-label="Toggle color theme" aria-pressed="false">
+          <span id="theme-toggle-label">Radiograph</span>
+        </button>
       </nav>
     </div>
   </header>
@@ -53,39 +75,43 @@
   <main class="shell shell-compact">
     <section class="hero-section" aria-label="Single-worker WASM benchmark">
       <div class="hero-header">
+        <div class="hero-eyebrow-row">
+          <span class="hero-pill">v1.2.1 · WASM simd128 · Single Web Worker</span>
+        </div>
         <h1 class="hero-title">Single-Worker WASM Benchmark Harness</h1>
         <p class="hero-lead">
           Measure wall-clock time (ms, ms/MP) and exact WebAssembly linear memory (<code>memory.buffer.byteLength</code>) across <code>preflight</code>, <code>inspect</code>, <code>clean_raw_pixels</code>, and <code>design_clean</code> on your device.
         </p>
         <div class="trust-strip" aria-label="Harness properties">
-          <span class="trust-item"><span class="trust-dot" aria-hidden="true"></span>Single Web Worker</span>
-          <span class="trust-item">No SharedArrayBuffer</span>
-          <span class="trust-item">Deterministic Synthetic Fixtures</span>
-          <span class="trust-item">100% Local Execution</span>
+          <span class="trust-item"><span class="trust-dot" aria-hidden="true"></span>Pure Rust · No unsafe</span>
+          <span class="trust-item">Deterministic simd128</span>
+          <span class="trust-item">100% Local · 0 Bytes Uploaded</span>
         </div>
       </div>
 
       <div class="tool-panel">
         <section class="controls-bar" aria-label="Benchmark input">
-          <div id="bench-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop a PNG or JPEG file or click to choose">
-            <input id="bench-file-input" type="file" accept="image/png,image/jpeg,.png,.jpg,.jpeg,.jfif,.apng" hidden />
-            <span class="dropzone-main">
-              <svg class="dropzone-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="4" y="4" width="16" height="16" rx="2" />
-                <rect x="9" y="9" width="6" height="6" />
-                <line x1="9" y1="1" x2="9" y2="4" />
-                <line x1="15" y1="1" x2="15" y2="4" />
-                <line x1="9" y1="20" x2="9" y2="23" />
-                <line x1="15" y1="20" x2="15" y2="23" />
-              </svg>
-              <span class="dropzone-primary">Drop a PNG or JPEG file to benchmark, or click to choose</span>
-            </span>
-            <span id="bench-file-name" class="dropzone-file"></span>
+          <div class="dropzone-row">
+            <div id="bench-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop a PNG or JPEG file or click to choose">
+              <input id="bench-file-input" type="file" accept="image/png,image/jpeg,.png,.jpg,.jpeg,.jfif,.apng" hidden />
+              <span class="dropzone-main">
+                <span class="dropzone-primary">Drop a PNG or JPEG file to benchmark, or click to choose</span>
+              </span>
+              <span id="bench-file-name" class="dropzone-file">Select a custom image or run a preset below</span>
+            </div>
+
+            <aside class="privacy-cue" aria-label="Local execution verification">
+              <span class="privacy-cue-primary">0 bytes uploaded</span>
+              <span class="privacy-cue-sub">Verify in DevTools -&gt; Network</span>
+            </aside>
           </div>
 
           <div class="toolbar-row">
             <div class="sample-group" role="group" aria-label="Synthetic benchmark presets">
-              <button id="btn-bench-8mp" type="button" class="btn btn-primary">
+              <button id="btn-bench-8mp-jpeg" type="button" class="btn btn-primary">
+                Run 8 MP Opaque Photo (3840 x 2160 JPEG)
+              </button>
+              <button id="btn-bench-8mp" type="button" class="btn btn-secondary">
                 Run 8 MP Synthetic (3840 x 2160 RGBA)
               </button>
               <button id="btn-bench-16mp" type="button" class="btn btn-secondary">
@@ -120,9 +146,14 @@
               <span class="metric-label">Peak WASM Linear Memory</span>
               <span id="res-peak" class="metric-value"></span>
             </div>
+            <div class="summary-actions">
+              <button id="btn-copy-summary" type="button" class="btn btn-secondary">
+                Copy Summary
+              </button>
+            </div>
           </div>
 
-          <div class="bench-table-wrap">
+          <div class="table-wrap bench-table-wrap">
             <table class="bench-table" aria-label="Stage benchmark timings">
               <thead>
                 <tr>
@@ -143,26 +174,26 @@
 
     <section class="boundary-box" aria-label="Measurement notes">
       <div class="boundary-head">
-        <svg class="scope-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <circle cx="12" cy="12" r="10" />
-          <line x1="12" y1="16" x2="12" y2="12" />
-          <line x1="12" y1="8" x2="12.01" y2="8" />
-        </svg>
         <h3>Measurement Notes</h3>
       </div>
       <ul class="bench-notes">
         <li>WebAssembly linear memory grows on demand and does not shrink until the worker is terminated; reload this page before running a fresh isolated memory pass.</li>
-        <li>Synthetic 8 MP (31.65 MB) and 16 MP (61.04 MB) presets build deterministic stored-block RGBA PNGs with hidden <code>alpha == 0</code> RGB payloads so every sanitization pass exercises full scrub and 2-px edge bleed.</li>
+        <li><strong>8 MP Opaque Photo (JPEG):</strong> synthesizes a deterministic seeded <code>3840 x 2160</code> photographic scene encoded at JPEG quality <code>0.85</code> (or pure-JS baseline JPEG fallback), reflecting typical opaque camera photo intake and exercising the v1.2.1 zero-work opaque fast path.</li>
+        <li><strong>8 MP and 16 MP Synthetic RGBA PNG:</strong> build deterministic uncompressed stored-block RGBA PNGs (31.65 MB and 61.04 MB) with hidden <code>alpha == 0</code> RGB payloads so every run exercises full scrub and active-border 2-px edge bleed.</li>
+        <li><strong>Copy Summary:</strong> copies a Markdown table of all completed runs in this session along with browser User-Agent, ISO timestamp, and the WASM linear memory note.</li>
       </ul>
     </section>
 
     <footer class="site-footer">
       <div class="footer-inner">
-        <span>Image Xray (MVF engine v1.2.0) - Single-Worker WASM Benchmark</span>
+        <span>Image Xray (MVF engine v1.2.1) - Dual-licensed MIT / Apache-2.0</span>
         <div class="footer-links">
-          <a href="./index.html">Back to Live Tool</a>
-          <a href="./index.html#benchmarks">Verified Desktop Results</a>
-          <a href="https://github.com/imagecompressorjs/image-xray" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="./index.html#scope">Scope</a>
+          <a href="./index.html#faq">FAQ</a>
+          <a href="./index.html#roadmap">Roadmap</a>
+          <a href="https://github.com/imagecompressorjs/image-xray/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a>
+          <a href="https://github.com/imagecompressorjs/image-xray/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">Security</a>
+          <a href="https://github.com/imagecompressorjs" target="_blank" rel="noopener noreferrer">About / Maintainer</a>
         </div>
       </div>
     </footer>
@@ -175,8 +206,10 @@
       dropzone: document.getElementById("bench-dropzone"),
       fileInput: document.getElementById("bench-file-input"),
       fileName: document.getElementById("bench-file-name"),
+      btn8mpJpeg: document.getElementById("btn-bench-8mp-jpeg"),
       btn8mp: document.getElementById("btn-bench-8mp"),
       btn16mp: document.getElementById("btn-bench-16mp"),
+      btnCopySummary: document.getElementById("btn-copy-summary"),
       status: document.getElementById("bench-status"),
       errorBox: document.getElementById("bench-error"),
       errorCode: document.getElementById("bench-error-code"),
@@ -190,8 +223,10 @@
     };
 
     let activeId = 0;
+    const completedRuns = [];
 
     function setBusy(isBusy, text = "") {
+      els.btn8mpJpeg.disabled = isBusy;
       els.btn8mp.disabled = isBusy;
       els.btn16mp.disabled = isBusy;
       els.status.textContent = text;
@@ -216,7 +251,36 @@
       return `${(n / (1024 * 1024)).toFixed(2)} MB`;
     }
 
+    function escapeMdCell(value) {
+      return String(value == null ? "" : value).replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+    }
+
+    function buildMarkdownSummary() {
+      const lines = [
+        "### Image Xray v1.2.1 Single-Worker Browser WASM Benchmark",
+        "",
+        `- Timestamp: ${new Date().toISOString()}`,
+        `- Browser UA: \`${navigator.userAgent}\``,
+        "- Memory Note: Single Web Worker (no SharedArrayBuffer). WebAssembly linear memory grows on demand and retains the worker high-water mark until page reload.",
+        "",
+        "| Input Fixture | Stage | Wall Time (ms) | ms/MP | WASM Memory (MB) | Peak WASM (MB) | Output Detail |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | :--- |",
+      ];
+
+      for (const run of completedRuns) {
+        const fixtureCell = `${run.label} (${run.width}x${run.height}, ${run.megapixels.toFixed(2)} MP, ${formatBytes(run.inputBytes)} in)`;
+        for (const row of run.stages) {
+          const msPerMp = run.megapixels > 0 ? row.ms / run.megapixels : row.ms;
+          lines.push(
+            `| ${escapeMdCell(fixtureCell)} | \`${escapeMdCell(row.stage)}\` | ${row.ms.toFixed(2)} | ${msPerMp.toFixed(2)} | ${row.memMb.toFixed(2)} | ${row.peakMb.toFixed(2)} | ${escapeMdCell(row.detail || "")} |`
+          );
+        }
+      }
+      return lines.join("\n");
+    }
+
     function renderResult(result) {
+      completedRuns.push(result);
       els.results.hidden = false;
       els.resLabel.textContent = result.label;
       els.resDims.textContent = `${result.width} x ${result.height} (${result.megapixels.toFixed(2)} MP)`;
@@ -246,12 +310,12 @@
       }
     }
 
-    function runSynthetic(width, height, label) {
+    function runSynthetic(type, width, height, label) {
       const id = ++activeId;
       showError(null);
       els.fileName.textContent = label;
       setBusy(true, `Starting ${label}...`);
-      worker.postMessage({ type: "bench_synthetic", id, width, height, label });
+      worker.postMessage({ type, id, width, height, label });
     }
 
     function runUserFile(file) {
@@ -309,12 +373,68 @@
       });
     });
 
+    els.btn8mpJpeg.addEventListener("click", () =>
+      runSynthetic(
+        "bench_synthetic_jpeg",
+        3840,
+        2160,
+        "8 MP Opaque Photo (3840 x 2160 JPEG)"
+      )
+    );
     els.btn8mp.addEventListener("click", () =>
-      runSynthetic(3840, 2160, "8 MP Synthetic (3840 x 2160 RGBA)")
+      runSynthetic(
+        "bench_synthetic",
+        3840,
+        2160,
+        "8 MP Synthetic (3840 x 2160 RGBA)"
+      )
     );
     els.btn16mp.addEventListener("click", () =>
-      runSynthetic(4000, 4000, "16 MP Synthetic (4000 x 4000 RGBA)")
+      runSynthetic(
+        "bench_synthetic",
+        4000,
+        4000,
+        "16 MP Synthetic (4000 x 4000 RGBA)"
+      )
     );
+
+    let copyResetTimer = null;
+    els.btnCopySummary.addEventListener("click", async () => {
+      if (completedRuns.length === 0) {
+        return;
+      }
+      const md = buildMarkdownSummary();
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(md);
+        } else {
+          const area = document.createElement("textarea");
+          area.value = md;
+          area.setAttribute("readonly", "");
+          area.style.position = "fixed";
+          area.style.opacity = "0";
+          document.body.append(area);
+          area.select();
+          document.execCommand("copy");
+          area.remove();
+        }
+        els.btnCopySummary.textContent = "Copied!";
+        if (copyResetTimer) {
+          clearTimeout(copyResetTimer);
+        }
+        copyResetTimer = setTimeout(() => {
+          els.btnCopySummary.textContent = "Copy Summary";
+        }, 1800);
+      } catch (_err) {
+        els.btnCopySummary.textContent = "Copy failed";
+        if (copyResetTimer) {
+          clearTimeout(copyResetTimer);
+        }
+        copyResetTimer = setTimeout(() => {
+          els.btnCopySummary.textContent = "Copy Summary";
+        }, 1800);
+      }
+    });
 
     els.dropzone.addEventListener("click", () => els.fileInput.click());
     els.dropzone.addEventListener("keydown", (event) => {
@@ -347,6 +467,42 @@
         runUserFile(files[0]);
       }
     });
+  </script>
+  <script>
+    (function () {
+      var btn = document.getElementById("theme-toggle");
+      var label = document.getElementById("theme-toggle-label");
+      var meta = document.getElementById("meta-theme-color");
+      if (!btn || !label) {
+        return;
+      }
+      function currentTheme() {
+        var explicit = document.documentElement.getAttribute("data-theme");
+        if (explicit === "dark" || explicit === "light") {
+          return explicit;
+        }
+        return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
+          ? "dark"
+          : "light";
+      }
+      function syncUi(theme) {
+        var isDark = theme === "dark";
+        btn.setAttribute("aria-pressed", String(isDark));
+        label.textContent = isDark ? "Paper" : "Radiograph";
+        if (meta) {
+          meta.setAttribute("content", isDark ? "#0D0F12" : "#FAFAF7");
+        }
+      }
+      syncUi(currentTheme());
+      btn.addEventListener("click", function () {
+        var next = currentTheme() === "dark" ? "light" : "dark";
+        document.documentElement.setAttribute("data-theme", next);
+        try {
+          localStorage.setItem("xray-theme", next);
+        } catch (_e) {}
+        syncUi(next);
+      });
+    })();
   </script>
 </body>
 </html>

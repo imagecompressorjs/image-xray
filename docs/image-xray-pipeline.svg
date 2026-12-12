@@ -3,72 +3,72 @@
   <desc id="pipeline-desc">Flow diagram from untrusted PNG or JPEG input bytes through Stage 0 zero-decode preflight, Stage 1 pixel and alpha forensics, and Stage 2 deterministic sRGB sanitization and export.</desc>
   <defs>
     <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38BDF8" />
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#7DE3F4" />
     </marker>
     <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M 0 1 L 10 5 L 0 9 z" fill="#10B981" />
     </marker>
     <marker id="arrow-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#EF4444" />
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#F87171" />
     </marker>
   </defs>
 
-  <!-- Canvas background -->
-  <rect x="0" y="0" width="960" height="232" rx="10" fill="#0B1120" stroke="#1E293B" stroke-width="1" />
+  <!-- Radiograph specimen plate background (high contrast in both Light Paper and Dark Radiograph themes) -->
+  <rect x="0" y="0" width="960" height="232" rx="10" fill="#0D0F12" stroke="#262C36" stroke-width="1.25" />
 
   <!-- Box 0: Input Bytes -->
-  <rect x="20" y="24" width="156" height="136" rx="8" fill="#111827" stroke="#1E293B" stroke-width="1.25" />
-  <text x="36" y="48" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="0.08em">INPUT</text>
-  <text x="36" y="70" fill="#F8FAFC" font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="14" font-weight="700">PNG / JPEG</text>
-  <line x1="36" y1="84" x2="160" y2="84" stroke="#1E293B" stroke-width="1" />
-  <text x="36" y="104" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">Untrusted bytes</text>
-  <text x="36" y="123" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">Magic byte sniff</text>
-  <text x="36" y="142" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">MIME &amp; extension</text>
+  <rect x="20" y="24" width="156" height="136" rx="8" fill="#151920" stroke="#262C36" stroke-width="1.25" />
+  <text x="36" y="48" fill="#9BA4B0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="0.08em">INPUT</text>
+  <text x="36" y="70" fill="#E6EDF3" font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="14" font-weight="700">PNG / JPEG</text>
+  <line x1="36" y1="84" x2="160" y2="84" stroke="#262C36" stroke-width="1" />
+  <text x="36" y="104" fill="#9BA4B0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">Untrusted bytes</text>
+  <text x="36" y="123" fill="#9BA4B0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">Magic byte sniff</text>
+  <text x="36" y="142" fill="#9BA4B0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">MIME &amp; extension</text>
 
   <!-- Arrow 0 -> 1 -->
-  <line x1="176" y1="92" x2="204" y2="92" stroke="#38BDF8" stroke-width="1.75" marker-end="url(#arrow-cyan)" />
+  <line x1="176" y1="92" x2="204" y2="92" stroke="#7DE3F4" stroke-width="1.75" marker-end="url(#arrow-cyan)" />
 
   <!-- Box 1: Stage 0 Preflight -->
-  <rect x="208" y="24" width="220" height="136" rx="8" fill="#111827" stroke="#38BDF8" stroke-width="1.25" />
-  <text x="224" y="48" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="0.08em">STAGE 0: ZERO-DECODE</text>
-  <text x="224" y="70" fill="#F8FAFC" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="700">preflight()</text>
-  <line x1="224" y1="84" x2="412" y2="84" stroke="#1E293B" stroke-width="1" />
-  <text x="224" y="104" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">CRC-32 &amp; inflate guards</text>
-  <text x="224" y="123" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">EXIF cycle &amp; header scan</text>
-  <text x="224" y="142" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">Checked peak memory cap</text>
+  <rect x="208" y="24" width="220" height="136" rx="8" fill="#151920" stroke="#7DE3F4" stroke-width="1.25" />
+  <text x="224" y="48" fill="#7DE3F4" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="0.08em">STAGE 0: ZERO-DECODE</text>
+  <text x="224" y="70" fill="#E6EDF3" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="700">preflight()</text>
+  <line x1="224" y1="84" x2="412" y2="84" stroke="#262C36" stroke-width="1" />
+  <text x="224" y="104" fill="#C4CDD8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">CRC-32 &amp; inflate guards</text>
+  <text x="224" y="123" fill="#C4CDD8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">EXIF cycle &amp; header scan</text>
+  <text x="224" y="142" fill="#C4CDD8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">Checked peak memory cap</text>
 
   <!-- Arrow 1 -> 2 -->
-  <line x1="428" y1="92" x2="456" y2="92" stroke="#38BDF8" stroke-width="1.75" marker-end="url(#arrow-cyan)" />
+  <line x1="428" y1="92" x2="456" y2="92" stroke="#7DE3F4" stroke-width="1.75" marker-end="url(#arrow-cyan)" />
 
   <!-- Box 2: Stage 1 Inspect -->
-  <rect x="460" y="24" width="216" height="136" rx="8" fill="#111827" stroke="#1E293B" stroke-width="1.25" />
-  <text x="476" y="48" fill="#F59E0B" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="0.08em">STAGE 1: FORENSICS</text>
-  <text x="476" y="70" fill="#F8FAFC" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="700">inspect()</text>
-  <line x1="476" y1="84" x2="660" y2="84" stroke="#1E293B" stroke-width="1" />
-  <text x="476" y="104" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">Straight 8-bit RGBA</text>
-  <text x="476" y="123" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">Hidden alpha=0 RGB %</text>
-  <text x="476" y="142" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">cICP / ICC conflict check</text>
+  <rect x="460" y="24" width="216" height="136" rx="8" fill="#151920" stroke="#262C36" stroke-width="1.25" />
+  <text x="476" y="48" fill="#FFB547" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="0.08em">STAGE 1: FORENSICS</text>
+  <text x="476" y="70" fill="#E6EDF3" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="700">inspect()</text>
+  <line x1="476" y1="84" x2="660" y2="84" stroke="#262C36" stroke-width="1" />
+  <text x="476" y="104" fill="#C4CDD8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">Straight 8-bit RGBA</text>
+  <text x="476" y="123" fill="#C4CDD8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">Hidden alpha=0 RGB %</text>
+  <text x="476" y="142" fill="#C4CDD8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">cICP / ICC conflict check</text>
 
   <!-- Arrow 2 -> 3 -->
   <line x1="676" y1="92" x2="704" y2="92" stroke="#10B981" stroke-width="1.75" marker-end="url(#arrow-emerald)" />
 
   <!-- Box 3: Stage 2 Sanitization -->
-  <rect x="708" y="24" width="232" height="136" rx="8" fill="#111827" stroke="#10B981" stroke-width="1.25" />
+  <rect x="708" y="24" width="232" height="136" rx="8" fill="#151920" stroke="#10B981" stroke-width="1.25" />
   <text x="724" y="48" fill="#10B981" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="0.08em">STAGE 2: SANITIZE</text>
-  <text x="724" y="70" fill="#F8FAFC" font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="14" font-weight="700">sRGB &amp; Clean Output</text>
-  <line x1="724" y1="84" x2="924" y2="84" stroke="#1E293B" stroke-width="1" />
-  <text x="724" y="104" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">clean_raw_pixels() RGBA</text>
-  <text x="724" y="123" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">design_clean() PNG</text>
-  <text x="724" y="142" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">ai_safe_export() RGB PNG</text>
+  <text x="724" y="70" fill="#E6EDF3" font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="14" font-weight="700">sRGB &amp; Clean Output</text>
+  <line x1="724" y1="84" x2="924" y2="84" stroke="#262C36" stroke-width="1" />
+  <text x="724" y="104" fill="#C4CDD8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">clean_raw_pixels() RGBA</text>
+  <text x="724" y="123" fill="#C4CDD8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">design_clean() PNG</text>
+  <text x="724" y="142" fill="#C4CDD8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">ai_safe_export() RGB PNG</text>
 
   <!-- Stage 0 fail-closed branch -->
-  <line x1="318" y1="160" x2="318" y2="179" stroke="#EF4444" stroke-width="1.4" marker-end="url(#arrow-red)" />
-  <rect x="208" y="183" width="220" height="30" rx="6" fill="#1C1014" stroke="#7F1D1D" stroke-width="1" />
-  <circle cx="222" cy="198" r="3.5" fill="#EF4444" />
+  <line x1="318" y1="160" x2="318" y2="179" stroke="#F87171" stroke-width="1.4" marker-end="url(#arrow-red)" />
+  <rect x="208" y="183" width="220" height="30" rx="6" fill="#2A1216" stroke="#7F1D2D" stroke-width="1" />
+  <circle cx="222" cy="198" r="3.5" fill="#F87171" />
   <text x="233" y="202" fill="#FCA5A5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5">Fail-closed reject pre-decode</text>
 
   <!-- Stage 1-2 invariant note -->
-  <rect x="460" y="183" width="480" height="30" rx="6" fill="#0D1D1A" stroke="#14532D" stroke-width="1" />
+  <rect x="460" y="183" width="480" height="30" rx="6" fill="#0B231C" stroke="#145943" stroke-width="1" />
   <circle cx="474" cy="198" r="3.5" fill="#10B981" />
   <text x="485" y="202" fill="#A7F3D0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5">Guaranteed: upright 8-bit sRGB, metadata stripped, 100% idempotent</text>
 </svg>

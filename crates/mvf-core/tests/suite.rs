@@ -1105,3 +1105,247 @@ fn test_clean_raw_pixels_design_clean_ai_safe_and_alpha_weighted_downscale() {
     // Pixel (3, 0) was completely transparent -> flattened to background_rgb [10, 20, 30]
     assert_eq!(&raw_ai.pixels[9..12], &[10, 20, 30]);
 }
+
+/// Brute-force v1.2.0 reference implementation of `design_clean_scrub_and_bleed` used exclusively
+/// to verify 100% bit-for-bit equivalence of the v1.2.1 active-row/border optimizations.
+fn naive_reference_scrub_and_bleed(rgba: &[u8], width: u32, height: u32) -> (Vec<u8>, bool) {
+    let w = width as usize;
+    let h = height as usize;
+    let n = w * h;
+
+    let mut buf0 = vec![0u8; n * 4];
+    let mut mask_0 = vec![0u8; n];
+    let mut any_zero_alpha = false;
+    let mut any_non_opaque = false;
+
+    for idx in 0..n {
+        let off = idx * 4;
+        let a = rgba[off + 3];
+        if a == 0 {
+            any_zero_alpha = true;
+            any_non_opaque = true;
+        } else {
+            if a < 255 {
+                any_non_opaque = true;
+            }
+            buf0[off] = rgba[off];
+            buf0[off + 1] = rgba[off + 1];
+            buf0[off + 2] = rgba[off + 2];
+            buf0[off + 3] = a;
+            mask_0[idx] = 1;
+        }
+    }
+
+    if !any_non_opaque {
+        let mut rgb = vec![0u8; n * 3];
+        for (px, dst) in buf0.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
+            dst[0] = px[0];
+            dst[1] = px[1];
+            dst[2] = px[2];
+        }
+        return (rgb, false);
+    }
+
+    if !any_zero_alpha {
+        return (buf0, true);
+    }
+
+    let mut buf1 = buf0.clone();
+    let mut mask_1 = vec![0u8; n];
+
+    for y in 0..h {
+        let y_min = y.saturating_sub(1);
+        let y_max = (y + 1).min(h - 1);
+        for x in 0..w {
+            let p = y * w + x;
+            if mask_0[p] != 0 {
+                continue;
+            }
+            let x_min = x.saturating_sub(1);
+            let x_max = (x + 1).min(w - 1);
+            let mut sum_r: u32 = 0;
+            let mut sum_g: u32 = 0;
+            let mut sum_b: u32 = 0;
+            let mut weight: u32 = 0;
+
+            for ny in y_min..=y_max {
+                let row_base = ny * w;
+                for nx in x_min..=x_max {
+                    if nx == x && ny == y {
+                        continue;
+                    }
+                    let q = row_base + nx;
+                    if mask_0[q] == 1 {
+                        let q_off = q * 4;
+                        let a_q = buf0[q_off + 3] as u32;
+                        sum_r += (buf0[q_off] as u32) * a_q;
+                        sum_g += (buf0[q_off + 1] as u32) * a_q;
+                        sum_b += (buf0[q_off + 2] as u32) * a_q;
+                        weight += a_q;
+                    }
+                }
+            }
+
+            if weight > 0 {
+                let half = weight / 2;
+                let p_off = p * 4;
+                buf1[p_off] = ((sum_r + half) / weight) as u8;
+                buf1[p_off + 1] = ((sum_g + half) / weight) as u8;
+                buf1[p_off + 2] = ((sum_b + half) / weight) as u8;
+                buf1[p_off + 3] = 0;
+                mask_1[p] = 1;
+            }
+        }
+    }
+
+    let mut buf2 = buf1.clone();
+
+    for y in 0..h {
+        let y_min = y.saturating_sub(1);
+        let y_max = (y + 1).min(h - 1);
+        for x in 0..w {
+            let p = y * w + x;
+            if mask_0[p] != 0 || mask_1[p] != 0 {
+                continue;
+            }
+            let x_min = x.saturating_sub(1);
+            let x_max = (x + 1).min(w - 1);
+            let mut sum_r: u32 = 0;
+            let mut sum_g: u32 = 0;
+            let mut sum_b: u32 = 0;
+            let mut count: u32 = 0;
+
+            for ny in y_min..=y_max {
+                let row_base = ny * w;
+                for nx in x_min..=x_max {
+                    if nx == x && ny == y {
+                        continue;
+                    }
+                    let q = row_base + nx;
+                    if mask_1[q] == 1 {
+                        let q_off = q * 4;
+                        sum_r += buf1[q_off] as u32;
+                        sum_g += buf1[q_off + 1] as u32;
+                        sum_b += buf1[q_off + 2] as u32;
+                        count += 1;
+                    }
+                }
+            }
+
+            if count > 0 {
+                let half = count / 2;
+                let p_off = p * 4;
+                buf2[p_off] = ((sum_r + half) / count) as u8;
+                buf2[p_off + 1] = ((sum_g + half) / count) as u8;
+                buf2[p_off + 2] = ((sum_b + half) / count) as u8;
+                buf2[p_off + 3] = 0;
+            }
+        }
+    }
+
+    (buf2, true)
+}
+
+#[test]
+fn test_2px_edge_bleed_matches_naive_reference_bit_for_bit() {
+    let assert_same = |label: &str, w: u32, h: u32, rgba: &[u8]| {
+        let fast = mvf_core::transform::design_clean_scrub_and_bleed(rgba, w, h);
+        let naive = naive_reference_scrub_and_bleed(rgba, w, h);
+        assert_eq!(
+            fast.1, naive.1,
+            "{}: has_alpha flag mismatch (fast={}, naive={})",
+            label, fast.1, naive.1
+        );
+        assert_eq!(
+            fast.0, naive.0,
+            "{}: pixel bytes diverge from naive reference",
+            label
+        );
+    };
+
+    // 1. 1x1 geometries: opaque, semi-transparent, transparent with hidden RGB
+    assert_same("1x1_opaque", 1, 1, &[12, 34, 56, 255]);
+    assert_same("1x1_semi", 1, 1, &[12, 34, 56, 128]);
+    assert_same("1x1_transparent", 1, 1, &[240, 120, 60, 0]);
+
+    // 2. 1x7 vertical strip with mixed visible and transparent pixels
+    let mut strip_v = vec![0u8; 7 * 4];
+    for y in 0..7 {
+        strip_v[y * 4..y * 4 + 4].copy_from_slice(&[200, (y * 30) as u8, 99, 0]);
+    }
+    strip_v[0..4].copy_from_slice(&[250, 10, 20, 255]);
+    strip_v[4 * 4..4 * 4 + 4].copy_from_slice(&[10, 240, 80, 96]);
+    assert_same("1x7_vertical_strip", 1, 7, &strip_v);
+
+    // 3. 7x1 horizontal strip with mixed visible and transparent pixels
+    let mut strip_h = vec![0u8; 7 * 4];
+    for x in 0..7 {
+        strip_h[x * 4..x * 4 + 4].copy_from_slice(&[88, 177, (x * 25) as u8, 0]);
+    }
+    strip_h[4..8].copy_from_slice(&[30, 60, 250, 200]);
+    strip_h[5 * 4..5 * 4 + 4].copy_from_slice(&[210, 190, 40, 255]);
+    assert_same("7x1_horizontal_strip", 7, 1, &strip_h);
+
+    // 4. 5x5 single opaque center pixel surrounded by hidden RGB
+    let mut center_5x5 = vec![0u8; 25 * 4];
+    for (i, px) in center_5x5.chunks_exact_mut(4).enumerate() {
+        px.copy_from_slice(&[(i * 9) as u8, 255, 17, 0]);
+    }
+    center_5x5[(2 * 5 + 2) * 4..(2 * 5 + 2) * 4 + 4].copy_from_slice(&[180, 90, 45, 255]);
+    assert_same("5x5_single_center", 5, 5, &center_5x5);
+
+    // 5. 5x5 corner pixel (top-left) and opposite corner (bottom-right)
+    let mut corner_5x5 = vec![0u8; 25 * 4];
+    for px in corner_5x5.chunks_exact_mut(4) {
+        px.copy_from_slice(&[77, 88, 99, 0]);
+    }
+    corner_5x5[0..4].copy_from_slice(&[255, 20, 10, 255]);
+    corner_5x5[(4 * 5 + 4) * 4..(4 * 5 + 4) * 4 + 4].copy_from_slice(&[15, 215, 245, 64]);
+    assert_same("5x5_corners", 5, 5, &corner_5x5);
+
+    // 6. All-opaque 8x6
+    let mut all_opaque = vec![0u8; 8 * 6 * 4];
+    for (i, px) in all_opaque.chunks_exact_mut(4).enumerate() {
+        px.copy_from_slice(&[(i * 7) as u8, (i * 13) as u8, (i * 19) as u8, 255]);
+    }
+    assert_same("8x6_all_opaque", 8, 6, &all_opaque);
+
+    // 7. All-transparent 8x6 with hidden RGB
+    let mut all_trans = vec![0u8; 8 * 6 * 4];
+    for (i, px) in all_trans.chunks_exact_mut(4).enumerate() {
+        px.copy_from_slice(&[(i * 11) as u8, 128, 250, 0]);
+    }
+    assert_same("8x6_all_transparent", 8, 6, &all_trans);
+
+    // 8. Semi-transparent only (no alpha == 0 pixels)
+    let mut semi_only = vec![0u8; 6 * 5 * 4];
+    for (i, px) in semi_only.chunks_exact_mut(4).enumerate() {
+        px.copy_from_slice(&[(i * 5) as u8, (i * 9) as u8, 200, ((i % 254) + 1) as u8]);
+    }
+    assert_same("6x5_semi_only", 6, 5, &semi_only);
+
+    // 9. 11x9 with 2-px gap borders, isolated rows, width=2 edge case, and distance >= 3 regions
+    let w = 11usize;
+    let h = 9usize;
+    let mut gap_grid = vec![0u8; w * h * 4];
+    for (i, px) in gap_grid.chunks_exact_mut(4).enumerate() {
+        px.copy_from_slice(&[222, (i * 3) as u8, 111, 0]);
+    }
+    // Left island at columns 0..2, rows 1..3
+    gap_grid[(1 * w + 0) * 4..(1 * w + 0) * 4 + 4].copy_from_slice(&[240, 30, 10, 255]);
+    gap_grid[(1 * w + 1) * 4..(1 * w + 1) * 4 + 4].copy_from_slice(&[200, 50, 20, 140]);
+    gap_grid[(2 * w + 1) * 4..(2 * w + 1) * 4 + 4].copy_from_slice(&[180, 70, 30, 80]);
+    // Right island separated by a 2-px horizontal gap (columns 2 and 3 are transparent -> col 4 visible)
+    gap_grid[(1 * w + 4) * 4..(1 * w + 4) * 4 + 4].copy_from_slice(&[20, 220, 250, 255]);
+    gap_grid[(2 * w + 4) * 4..(2 * w + 4) * 4 + 4].copy_from_slice(&[10, 180, 210, 110]);
+    // Bottom-right island separated by >= 4 transparent rows/cols
+    gap_grid[(8 * w + 10) * 4..(8 * w + 10) * 4 + 4].copy_from_slice(&[90, 255, 60, 190]);
+    assert_same("11x9_2px_gap_and_far_regions", w as u32, h as u32, &gap_grid);
+
+    // 10. 2x2 narrow boundary case
+    let narrow_2x2: Vec<u8> = vec![
+        250, 10, 20, 255, 99, 99, 99, 0,
+        88, 88, 88, 0, 77, 77, 77, 0,
+    ];
+    assert_same("2x2_narrow", 2, 2, &narrow_2x2);
+}

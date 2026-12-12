@@ -248,6 +248,318 @@ function buildSyntheticRgbaPng(width, height) {
   return png;
 }
 
+// Deterministic 32-bit PRNG (Mulberry32) for repeatable photographic texture synthesis.
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function nextRand() {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Deterministic pure-JS baseline sequential DCT (SOF0) YCbCr 4:4:4 JPEG fallback
+ * used only when OffscreenCanvas is unavailable. Produces valid ITU-T T.81 framing
+ * with deterministic photographic gradients and non-zero AC coefficients per MCU.
+ */
+function buildMinimalBaselineJpeg(width, height) {
+  const mcuCols = Math.ceil(width / 8);
+  const mcuRows = Math.ceil(height / 8);
+  const mcuCount = mcuCols * mcuRows;
+
+  // Standard ITU-T T.81 Table K.3 luminance DC Huffman codes for categories 0..=11
+  const DC_CODES = [
+    0x00, 0x02, 0x03, 0x04, 0x05, 0x06, 0x0e, 0x1e, 0x3e, 0x7e, 0xfe, 0x1fe,
+  ];
+  const DC_LENS = [2, 3, 3, 3, 3, 3, 4, 5, 6, 7, 8, 9];
+
+  // Standard quantization matrix (all >= 1)
+  const QTABLE = [
+    16, 11, 10, 16, 24, 40, 51, 61,
+    12, 12, 14, 19, 26, 58, 60, 55,
+    14, 13, 16, 24, 40, 57, 69, 56,
+    14, 17, 22, 29, 51, 87, 80, 62,
+    18, 22, 37, 56, 68, 109, 103, 77,
+    24, 35, 55, 64, 81, 104, 113, 92,
+    49, 64, 78, 87, 103, 121, 120, 101,
+    72, 92, 95, 98, 112, 100, 103, 99,
+  ];
+
+  let cap = Math.max(4096, mcuCount * 10 + 512);
+  let out = new Uint8Array(cap);
+  let pos = 0;
+
+  function ensureCap(extra) {
+    if (pos + extra <= cap) {
+      return;
+    }
+    while (pos + extra > cap) {
+      cap *= 2;
+    }
+    const next = new Uint8Array(cap);
+    next.set(out.subarray(0, pos), 0);
+    out = next;
+  }
+
+  function pushByte(b) {
+    ensureCap(1);
+    out[pos++] = b & 0xff;
+  }
+
+  function pushBytes(arr) {
+    ensureCap(arr.length);
+    for (let i = 0; i < arr.length; i++) {
+      out[pos++] = arr[i] & 0xff;
+    }
+  }
+
+  // SOI
+  pushBytes([0xff, 0xd8]);
+
+  // APP0 JFIF 1.01
+  pushBytes([
+    0xff, 0xe0, 0x00, 0x10,
+    0x4a, 0x46, 0x49, 0x46, 0x00,
+    0x01, 0x01, 0x00,
+    0x00, 0x01, 0x00, 0x01,
+    0x00, 0x00,
+  ]);
+
+  // DQT (table 0, 8-bit)
+  pushBytes([0xff, 0xdb, 0x00, 0x43, 0x00]);
+  pushBytes(QTABLE);
+
+  // SOF0 (8-bit, 3 components YCbCr 4:4:4)
+  pushBytes([
+    0xff, 0xc0, 0x00, 0x11, 0x08,
+    (height >>> 8) & 0xff, height & 0xff,
+    (width >>> 8) & 0xff, width & 0xff,
+    0x03,
+    0x01, 0x11, 0x00,
+    0x02, 0x11, 0x00,
+    0x03, 0x11, 0x00,
+  ]);
+
+  // DHT DC table 0 (Table K.3)
+  pushBytes([
+    0xff, 0xc4, 0x00, 0x1f, 0x00,
+    0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+  ]);
+
+  // DHT AC table 0 (2 symbols at length 2: 0x00 EOB -> 00, 0x01 run=0/size=1 -> 01)
+  pushBytes([
+    0xff, 0xc4, 0x00, 0x15, 0x10,
+    0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0x00, 0x01,
+  ]);
+
+  // SOS (3 components, all using DC0 / AC0)
+  pushBytes([
+    0xff, 0xda, 0x00, 0x0c, 0x03,
+    0x01, 0x00,
+    0x02, 0x00,
+    0x03, 0x00,
+    0x00, 0x3f, 0x00,
+  ]);
+
+  // Bit writer with JPEG 0xFF -> 0xFF 0x00 byte stuffing
+  let bitBuf = 0;
+  let bitCount = 0;
+
+  function writeBits(val, len) {
+    bitBuf = (bitBuf << len) | (val & ((1 << len) - 1));
+    bitCount += len;
+    while (bitCount >= 8) {
+      bitCount -= 8;
+      const b = (bitBuf >>> bitCount) & 0xff;
+      ensureCap(2);
+      out[pos++] = b;
+      if (b === 0xff) {
+        out[pos++] = 0x00;
+      }
+    }
+  }
+
+  function writeDcAndAc(diff, acSignBit) {
+    if (diff === 0) {
+      writeBits(DC_CODES[0], DC_LENS[0]);
+    } else {
+      const abs = diff < 0 ? -diff : diff;
+      const cat = 32 - Math.clz32(abs);
+      writeBits(DC_CODES[cat], DC_LENS[cat]);
+      const magBits = diff > 0 ? diff : diff + ((1 << cat) - 1);
+      writeBits(magBits, cat);
+    }
+    // Emit AC1 (symbol 0x01 -> code 0b01, len 2) + 1-bit sign, then EOB (0x00 -> 0b00, len 2)
+    writeBits(0x01, 2);
+    writeBits(acSignBit & 1, 1);
+    writeBits(0x00, 2);
+  }
+
+  let prevY = 0;
+  let prevCb = 0;
+  let prevCr = 0;
+
+  for (let by = 0; by < mcuRows; by++) {
+    const ny = Math.floor((by * 100) / Math.max(1, mcuRows - 1));
+    for (let bx = 0; bx < mcuCols; bx++) {
+      const nx = Math.floor((bx * 100) / Math.max(1, mcuCols - 1));
+      const hash = ((bx * 37 + by * 17) ^ (bx * by)) & 7;
+      // Quantized DC values bounded cleanly in [-50, 50]
+      const dcY = Math.floor(((ny - 50) * 3) / 4) + hash - 4;
+      const dcCb = Math.floor(((50 - nx) * 2) / 5) - Math.floor(ny / 6);
+      const dcCr = Math.floor(((nx - 50) * 2) / 5) + Math.floor((ny - 50) / 5);
+
+      const signBit = (bx ^ by) & 1;
+      writeDcAndAc(dcY - prevY, signBit);
+      prevY = dcY;
+      writeDcAndAc(dcCb - prevCb, signBit ^ 1);
+      prevCb = dcCb;
+      writeDcAndAc(dcCr - prevCr, (bx + by) & 1);
+      prevCr = dcCr;
+    }
+  }
+
+  // Pad trailing partial byte with 1-bits per JPEG spec
+  if (bitCount > 0) {
+    const pad = 8 - bitCount;
+    writeBits((1 << pad) - 1, pad);
+  }
+
+  // EOI
+  pushBytes([0xff, 0xd9]);
+
+  return out.subarray(0, pos);
+}
+
+/**
+ * Generates a deterministic seeded 8 MP photographic opaque JPEG scene.
+ * Uses OffscreenCanvas + convertToBlob({ type: "image/jpeg", quality: 0.85 }) when available,
+ * falling back to buildMinimalBaselineJpeg() otherwise.
+ */
+async function buildSyntheticPhotoJpeg(width, height) {
+  if (typeof OffscreenCanvas !== "undefined") {
+    try {
+      const canvas = new OffscreenCanvas(width, height);
+      const ctx = canvas.getContext("2d", { alpha: false });
+      if (ctx && typeof canvas.convertToBlob === "function") {
+        const rand = mulberry32(0x51a7f3c9);
+
+        // 1. Multi-stop daylight sky gradient
+        const sky = ctx.createLinearGradient(0, 0, 0, height * 0.65);
+        sky.addColorStop(0, "#1d3557");
+        sky.addColorStop(0.45, "#457b9d");
+        sky.addColorStop(0.82, "#a8c5d9");
+        sky.addColorStop(1, "#e8c89e");
+        ctx.fillStyle = sky;
+        ctx.fillRect(0, 0, width, height);
+
+        // 2. Warm sun halo
+        const sun = ctx.createRadialGradient(
+          width * 0.72,
+          height * 0.34,
+          width * 0.01,
+          width * 0.72,
+          height * 0.34,
+          width * 0.28
+        );
+        sun.addColorStop(0, "rgba(255, 245, 224, 0.92)");
+        sun.addColorStop(0.35, "rgba(244, 185, 118, 0.45)");
+        sun.addColorStop(1, "rgba(244, 185, 118, 0)");
+        ctx.fillStyle = sun;
+        ctx.fillRect(0, 0, width, height * 0.75);
+
+        // 3. Three deterministic layered ridge silhouettes
+        const ridges = [
+          { baseY: height * 0.56, amp: height * 0.12, step: 64, color: "#4c6273" },
+          { baseY: height * 0.66, amp: height * 0.11, step: 48, color: "#344955" },
+          { baseY: height * 0.77, amp: height * 0.08, step: 36, color: "#23323b" },
+        ];
+        for (let r = 0; r < ridges.length; r++) {
+          const cfg = ridges[r];
+          ctx.beginPath();
+          ctx.moveTo(0, height);
+          let yCur = cfg.baseY;
+          for (let x = 0; x <= width + cfg.step; x += cfg.step) {
+            const wave =
+              Math.sin(x * (0.0022 + r * 0.0014) + r * 2.1) * cfg.amp * 0.65 +
+              Math.cos(x * (0.0071 + r * 0.0023)) * cfg.amp * 0.28;
+            yCur = cfg.baseY + wave + (rand() - 0.5) * cfg.amp * 0.22;
+            ctx.lineTo(x, yCur);
+          }
+          ctx.lineTo(width, height);
+          ctx.closePath();
+          ctx.fillStyle = cfg.color;
+          ctx.fill();
+        }
+
+        // 4. Foreground lake reflection gradient and crisp architectural edge geometry
+        const water = ctx.createLinearGradient(0, height * 0.78, 0, height);
+        water.addColorStop(0, "#2c4654");
+        water.addColorStop(0.5, "#1f3440");
+        water.addColorStop(1, "#121f27");
+        ctx.fillStyle = water;
+        ctx.fillRect(0, height * 0.8, width, height * 0.2);
+
+        for (let i = 0; i < 42; i++) {
+          const rx = Math.floor(rand() * width);
+          const ry = Math.floor(height * 0.81 + rand() * height * 0.17);
+          const rw = Math.floor(90 + rand() * 340);
+          const rh = Math.floor(2 + rand() * 6);
+          ctx.fillStyle =
+            i % 2 === 0 ? "rgba(244, 211, 158, 0.24)" : "rgba(176, 212, 232, 0.18)";
+          ctx.fillRect(rx, ry, rw, rh);
+        }
+
+        // 5. Deterministic tiled photographic micro-texture for realistic JPEG entropy
+        const tileSize = 256;
+        const tile = new OffscreenCanvas(tileSize, tileSize);
+        const tctx = tile.getContext("2d");
+        if (tctx) {
+          const imgData = tctx.createImageData(tileSize, tileSize);
+          const data = imgData.data;
+          for (let p = 0; p < data.length; p += 4) {
+            const lum = Math.floor(rand() * 256);
+            const chroma = Math.floor((rand() - 0.5) * 32);
+            data[p] = Math.max(0, Math.min(255, lum + chroma));
+            data[p + 1] = lum;
+            data[p + 2] = Math.max(0, Math.min(255, lum - chroma));
+            data[p + 3] = 255;
+          }
+          tctx.putImageData(imgData, 0, 0);
+          const pattern = ctx.createPattern(tile, "repeat");
+          if (pattern) {
+            ctx.save();
+            ctx.globalAlpha = 0.16;
+            ctx.fillStyle = pattern;
+            ctx.fillRect(0, 0, width, height);
+            ctx.restore();
+          }
+        }
+
+        const blob = await canvas.convertToBlob({
+          type: "image/jpeg",
+          quality: 0.85,
+        });
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+          return { bytes, generator: "OffscreenCanvas JPEG q=0.85" };
+        }
+      }
+    } catch (_err) {
+      // Fall through to deterministic pure-JS baseline JPEG encoder.
+    }
+  }
+
+  return {
+    bytes: buildMinimalBaselineJpeg(width, height),
+    generator: "Pure-JS baseline JPEG fallback",
+  };
+}
+
 function runBenchSuite(mod, initOutput, bytes, label, filename, mime) {
   const preflightOpts = {};
   if (filename) {
@@ -380,6 +692,35 @@ self.addEventListener("message", async (event) => {
         label,
         `synthetic_${width}x${height}.png`,
         "image/png"
+      );
+      self.postMessage({ type: "bench_result", id, ok: true, result, genMs });
+      return;
+    }
+
+    if (type === "bench_synthetic_jpeg") {
+      const width = msg.width;
+      const height = msg.height;
+      const label = msg.label || `${width}x${height} Opaque Photo JPEG`;
+      self.postMessage({
+        type: "bench_status",
+        id,
+        status: `Synthesizing deterministic ${width} x ${height} opaque photo JPEG...`,
+      });
+      const tGen = performance.now();
+      const { bytes, generator } = await buildSyntheticPhotoJpeg(width, height);
+      const genMs = performance.now() - tGen;
+      self.postMessage({
+        type: "bench_status",
+        id,
+        status: `Generated ${(bytes.byteLength / (1024 * 1024)).toFixed(2)} MB JPEG (${generator}) in ${genMs.toFixed(0)} ms. Running WASM benchmark...`,
+      });
+      const result = runBenchSuite(
+        mod,
+        initOutput,
+        bytes,
+        label,
+        `synthetic_photo_${width}x${height}.jpg`,
+        "image/jpeg"
       );
       self.postMessage({ type: "bench_result", id, ok: true, result, genMs });
       return;

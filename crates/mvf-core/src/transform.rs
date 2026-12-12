@@ -8,7 +8,7 @@ pub fn bake_exif_orientation(
     height: u32,
     orientation: u8,
 ) -> (Vec<u8>, u32, u32) {
-    if orientation <= 1 || orientation > 8 {
+    if orientation <= 1 || orientation > 8 || width == 0 || height == 0 {
         return (rgba, width, height);
     }
 
@@ -18,27 +18,83 @@ pub fn bake_exif_orientation(
         5 | 6 | 7 | 8 => (h, w),
         _ => (w, h),
     };
+    let row_bytes = w * 4;
     let mut out = vec![0u8; out_w * out_h * 4];
 
-    for y in 0..h {
-        for x in 0..w {
-            let (dx, dy) = match orientation {
-                2 => (w - 1 - x, y),         // Flip horizontal
-                3 => (w - 1 - x, h - 1 - y), // Rotate 180
-                4 => (x, h - 1 - y),         // Flip vertical
-                5 => (y, x),                 // Transpose
-                6 => (h - 1 - y, x),         // Rotate 90 CW
-                7 => (h - 1 - y, w - 1 - x), // Transverse
-                8 => (y, w - 1 - x),         // Rotate 270 CW / 90 CCW
-                _ => (x, y),
-            };
-            let src = (y * w + x) * 4;
-            let dst = (dy * out_w + dx) * 4;
-            out[dst] = rgba[src];
-            out[dst + 1] = rgba[src + 1];
-            out[dst + 2] = rgba[src + 2];
-            out[dst + 3] = rgba[src + 3];
+    match orientation {
+        2 => {
+            // Flip horizontal
+            for (src_row, dst_row) in rgba
+                .chunks_exact(row_bytes)
+                .zip(out.chunks_exact_mut(row_bytes))
+            {
+                for (src_px, dst_px) in src_row
+                    .chunks_exact(4)
+                    .zip(dst_row.chunks_exact_mut(4).rev())
+                {
+                    dst_px.copy_from_slice(src_px);
+                }
+            }
         }
+        3 => {
+            // Rotate 180
+            for (src_px, dst_px) in rgba
+                .chunks_exact(4)
+                .zip(out.chunks_exact_mut(4).rev())
+            {
+                dst_px.copy_from_slice(src_px);
+            }
+        }
+        4 => {
+            // Flip vertical
+            for (src_row, dst_row) in rgba
+                .chunks_exact(row_bytes)
+                .zip(out.chunks_exact_mut(row_bytes).rev())
+            {
+                dst_row.copy_from_slice(src_row);
+            }
+        }
+        5 => {
+            // Transpose: (x, y) -> (y, x)
+            for (y, src_row) in rgba.chunks_exact(row_bytes).enumerate() {
+                for (x, src_px) in src_row.chunks_exact(4).enumerate() {
+                    let dst = (x * out_w + y) * 4;
+                    out[dst..dst + 4].copy_from_slice(src_px);
+                }
+            }
+        }
+        6 => {
+            // Rotate 90 CW: (x, y) -> (h - 1 - y, x)
+            for (y, src_row) in rgba.chunks_exact(row_bytes).enumerate() {
+                let dx = h - 1 - y;
+                for (x, src_px) in src_row.chunks_exact(4).enumerate() {
+                    let dst = (x * out_w + dx) * 4;
+                    out[dst..dst + 4].copy_from_slice(src_px);
+                }
+            }
+        }
+        7 => {
+            // Transverse: (x, y) -> (h - 1 - y, w - 1 - x)
+            for (y, src_row) in rgba.chunks_exact(row_bytes).enumerate() {
+                let dx = h - 1 - y;
+                for (x, src_px) in src_row.chunks_exact(4).enumerate() {
+                    let dy = w - 1 - x;
+                    let dst = (dy * out_w + dx) * 4;
+                    out[dst..dst + 4].copy_from_slice(src_px);
+                }
+            }
+        }
+        8 => {
+            // Rotate 270 CW / 90 CCW: (x, y) -> (y, w - 1 - x)
+            for (y, src_row) in rgba.chunks_exact(row_bytes).enumerate() {
+                for (x, src_px) in src_row.chunks_exact(4).enumerate() {
+                    let dy = w - 1 - x;
+                    let dst = (dy * out_w + y) * 4;
+                    out[dst..dst + 4].copy_from_slice(src_px);
+                }
+            }
+        }
+        _ => unreachable!(),
     }
 
     (out, out_w as u32, out_h as u32)
@@ -72,49 +128,66 @@ pub fn compute_pixel_inspection(
     let mut zero_alpha_non_uniform_rgb_count: u64 = 0;
     let mut semi_transparent_pixel_count: u64 = 0;
 
-    let mut buffers = if opts.include_xray_buffers {
+    let buffers = if opts.include_xray_buffers {
         let rgb_len = (width as usize) * (height as usize) * 3;
+        let mut light = vec![0u8; rgb_len];
+        let mut dark = vec![0u8; rgb_len];
+        let mut raw = vec![0u8; rgb_len];
+
+        for (((px, l_dst), d_dst), r_dst) in rgba
+            .chunks_exact(4)
+            .zip(light.chunks_exact_mut(3))
+            .zip(dark.chunks_exact_mut(3))
+            .zip(raw.chunks_exact_mut(3))
+        {
+            let r = px[0];
+            let g = px[1];
+            let b = px[2];
+            let a = px[3];
+
+            if a == 0 {
+                zero_alpha_pixel_count += 1;
+                if (r | g | b) != 0 {
+                    zero_alpha_non_uniform_rgb_count += 1;
+                }
+            } else if a < 255 {
+                semi_transparent_pixel_count += 1;
+            }
+
+            l_dst[0] = composite_channel(r, 255, a);
+            l_dst[1] = composite_channel(g, 255, a);
+            l_dst[2] = composite_channel(b, 255, a);
+
+            d_dst[0] = composite_channel(r, 0, a);
+            d_dst[1] = composite_channel(g, 0, a);
+            d_dst[2] = composite_channel(b, 0, a);
+
+            r_dst[0] = r;
+            r_dst[1] = g;
+            r_dst[2] = b;
+        }
+
         Some(XRayBuffers {
             width,
             height,
-            light_composite_rgb: vec![0u8; rgb_len],
-            dark_composite_rgb: vec![0u8; rgb_len],
-            raw_rgb_alpha_stripped: vec![0u8; rgb_len],
+            light_composite_rgb: light,
+            dark_composite_rgb: dark,
+            raw_rgb_alpha_stripped: raw,
         })
     } else {
+        for px in rgba.chunks_exact(4) {
+            let a = px[3];
+            if a == 0 {
+                zero_alpha_pixel_count += 1;
+                if (px[0] | px[1] | px[2]) != 0 {
+                    zero_alpha_non_uniform_rgb_count += 1;
+                }
+            } else if a < 255 {
+                semi_transparent_pixel_count += 1;
+            }
+        }
         None
     };
-
-    for (idx, px) in rgba.chunks_exact(4).enumerate() {
-        let r = px[0];
-        let g = px[1];
-        let b = px[2];
-        let a = px[3];
-
-        if a == 0 {
-            zero_alpha_pixel_count += 1;
-            if (r | g | b) != 0 {
-                zero_alpha_non_uniform_rgb_count += 1;
-            }
-        } else if a < 255 {
-            semi_transparent_pixel_count += 1;
-        }
-
-        if let Some(ref mut bufs) = buffers {
-            let out_off = idx * 3;
-            bufs.light_composite_rgb[out_off] = composite_channel(r, 255, a);
-            bufs.light_composite_rgb[out_off + 1] = composite_channel(g, 255, a);
-            bufs.light_composite_rgb[out_off + 2] = composite_channel(b, 255, a);
-
-            bufs.dark_composite_rgb[out_off] = composite_channel(r, 0, a);
-            bufs.dark_composite_rgb[out_off + 1] = composite_channel(g, 0, a);
-            bufs.dark_composite_rgb[out_off + 2] = composite_channel(b, 0, a);
-
-            bufs.raw_rgb_alpha_stripped[out_off] = r;
-            bufs.raw_rgb_alpha_stripped[out_off + 1] = g;
-            bufs.raw_rgb_alpha_stripped[out_off + 2] = b;
-        }
-    }
 
     let zero_alpha_non_uniform_rgb_pct = if zero_alpha_pixel_count > 0 {
         (zero_alpha_non_uniform_rgb_count as f64 / zero_alpha_pixel_count as f64) * 100.0
@@ -130,6 +203,92 @@ pub fn compute_pixel_inspection(
         has_semi_transparent: semi_transparent_pixel_count > 0,
         all_alpha_opaque: zero_alpha_pixel_count == 0 && semi_transparent_pixel_count == 0,
         buffers,
+    }
+}
+
+#[inline(always)]
+fn accum_pass1_neighbor(
+    row_buf: &[u8],
+    row_m0: &[u8],
+    nx: usize,
+    sum_r: &mut u32,
+    sum_g: &mut u32,
+    sum_b: &mut u32,
+    weight: &mut u32,
+) {
+    if row_m0[nx] == 1 {
+        let off = nx * 4;
+        let px = &row_buf[off..off + 4];
+        let a = px[3] as u32;
+        *sum_r += (px[0] as u32) * a;
+        *sum_g += (px[1] as u32) * a;
+        *sum_b += (px[2] as u32) * a;
+        *weight += a;
+    }
+}
+
+#[inline(always)]
+fn write_pass1_pixel(
+    dst_row: &mut [u8],
+    m1_row: &mut [u8],
+    x: usize,
+    sum_r: u32,
+    sum_g: u32,
+    sum_b: u32,
+    weight: u32,
+    any_p1: &mut bool,
+    any_unfilled: &mut bool,
+) {
+    if weight > 0 {
+        let half = weight / 2;
+        let off = x * 4;
+        dst_row[off] = ((sum_r + half) / weight) as u8;
+        dst_row[off + 1] = ((sum_g + half) / weight) as u8;
+        dst_row[off + 2] = ((sum_b + half) / weight) as u8;
+        dst_row[off + 3] = 0;
+        m1_row[x] = 1;
+        *any_p1 = true;
+    } else {
+        *any_unfilled = true;
+    }
+}
+
+#[inline(always)]
+fn accum_pass2_neighbor(
+    row_buf: &[u8],
+    row_m1: &[u8],
+    nx: usize,
+    sum_r: &mut u32,
+    sum_g: &mut u32,
+    sum_b: &mut u32,
+    count: &mut u32,
+) {
+    if row_m1[nx] == 1 {
+        let off = nx * 4;
+        let px = &row_buf[off..off + 4];
+        *sum_r += px[0] as u32;
+        *sum_g += px[1] as u32;
+        *sum_b += px[2] as u32;
+        *count += 1;
+    }
+}
+
+#[inline(always)]
+fn write_pass2_pixel(
+    dst_row: &mut [u8],
+    x: usize,
+    sum_r: u32,
+    sum_g: u32,
+    sum_b: u32,
+    count: u32,
+) {
+    if count > 0 {
+        let half = count / 2;
+        let off = x * 4;
+        dst_row[off] = ((sum_r + half) / count) as u8;
+        dst_row[off + 1] = ((sum_g + half) / count) as u8;
+        dst_row[off + 2] = ((sum_b + half) / count) as u8;
+        dst_row[off + 3] = 0;
     }
 }
 
@@ -149,36 +308,28 @@ pub fn design_clean_scrub_and_bleed(rgba: &[u8], width: u32, height: u32) -> (Ve
     let w = width as usize;
     let h = height as usize;
     let n = w * h;
+    if n == 0 {
+        return (Vec::new(), false);
+    }
+    let total_rgba_bytes = n * 4;
+    let rgba = &rgba[..total_rgba_bytes];
 
-    // Step A: Unconditional scrub of alpha == 0 pixels + binary visibility mask_0.
-    let mut buf0 = vec![0u8; n * 4];
-    let mut mask_0 = vec![0u8; n];
-    let mut any_zero_alpha = false;
-    let mut any_non_opaque = false;
-
-    for idx in 0..n {
-        let off = idx * 4;
-        let a = rgba[off + 3];
+    // Fast linear pre-scan to unlock zero-work fast paths without allocating bleed buffers.
+    let mut zero_alpha_pixel_count: usize = 0;
+    let mut any_semi_transparent = false;
+    for px in rgba.chunks_exact(4) {
+        let a = px[3];
         if a == 0 {
-            any_zero_alpha = true;
-            any_non_opaque = true;
-            // buf0[off..off+4] remains [0, 0, 0, 0] and mask_0[idx] remains 0.
-        } else {
-            if a < 255 {
-                any_non_opaque = true;
-            }
-            buf0[off] = rgba[off];
-            buf0[off + 1] = rgba[off + 1];
-            buf0[off + 2] = rgba[off + 2];
-            buf0[off + 3] = a;
-            mask_0[idx] = 1;
+            zero_alpha_pixel_count += 1;
+        } else if a < 255 {
+            any_semi_transparent = true;
         }
     }
 
-    // Fast path: fully opaque image -> pack directly to Color Type 2 RGB.
-    if !any_non_opaque {
+    // Fast path 1: fully opaque image -> pack directly to Color Type 2 RGB (zero bleed allocation).
+    if zero_alpha_pixel_count == 0 && !any_semi_transparent {
         let mut rgb = vec![0u8; n * 3];
-        for (px, dst) in buf0.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
+        for (px, dst) in rgba.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
             dst[0] = px[0];
             dst[1] = px[1];
             dst[2] = px[2];
@@ -186,105 +337,399 @@ pub fn design_clean_scrub_and_bleed(rgba: &[u8], width: u32, height: u32) -> (Ve
         return (rgb, false);
     }
 
-    // Fast path: semi-transparent pixels exist, but zero alpha == 0 pixels exist -> no bleed needed.
-    if !any_zero_alpha {
-        return (buf0, true);
+    // Fast path 2: semi-transparent pixels exist, but zero alpha == 0 pixels exist -> no bleed needed.
+    if zero_alpha_pixel_count == 0 {
+        return (rgba.to_vec(), true);
+    }
+
+    // Fast path 3: all pixels have alpha == 0 (zero visible source pixels) -> linear zero scrub, skip Step B.
+    if zero_alpha_pixel_count == n {
+        let mut out = vec![0u8; total_rgba_bytes];
+        for px in out.chunks_exact_mut(4) {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+            px[3] = 0;
+        }
+        return (out, true);
+    }
+
+    // Step A: Unconditional scrub of alpha == 0 pixels + binary visibility mask_0 + row activity flags.
+    let row_bytes = w * 4;
+    let mut buf0 = vec![0u8; total_rgba_bytes];
+    let mut mask_0 = vec![0u8; n];
+    let mut row_has_alpha = vec![false; h];
+    let mut row_has_zero = vec![false; h];
+
+    for (y, ((src_row, dst_row), m0_row)) in rgba
+        .chunks_exact(row_bytes)
+        .zip(buf0.chunks_exact_mut(row_bytes))
+        .zip(mask_0.chunks_exact_mut(w))
+        .enumerate()
+    {
+        let mut has_alpha = false;
+        let mut has_zero = false;
+        for ((src_px, dst_px), m0) in src_row
+            .chunks_exact(4)
+            .zip(dst_row.chunks_exact_mut(4))
+            .zip(m0_row.iter_mut())
+        {
+            let a = src_px[3];
+            if a == 0 {
+                has_zero = true;
+                // dst_px remains [0, 0, 0, 0] and *m0 remains 0.
+            } else {
+                has_alpha = true;
+                dst_px[0] = src_px[0];
+                dst_px[1] = src_px[1];
+                dst_px[2] = src_px[2];
+                dst_px[3] = a;
+                *m0 = 1;
+            }
+        }
+        row_has_alpha[y] = has_alpha;
+        row_has_zero[y] = has_zero;
     }
 
     // Step B - Pass 1 (Distance 1): read strictly from buf0/mask_0, write to separate buf1/mask_1.
-    let mut buf1 = buf0.clone();
+    let mut buf1 = vec![0u8; total_rgba_bytes];
     let mut mask_1 = vec![0u8; n];
+    let mut row_has_p1 = vec![false; h];
+    let mut row_has_unfilled = vec![false; h];
+    let mut any_p1_global = false;
+    let mut any_unfilled_global = false;
 
     for y in 0..h {
-        let y_min = y.saturating_sub(1);
-        let y_max = (y + 1).min(h - 1);
-        for x in 0..w {
-            let p = y * w + x;
-            if mask_0[p] != 0 {
-                continue;
+        let row_byte_start = y * row_bytes;
+        let row_byte_end = row_byte_start + row_bytes;
+        let curr_buf0 = &buf0[row_byte_start..row_byte_end];
+        let dst_row = &mut buf1[row_byte_start..row_byte_end];
+        dst_row.copy_from_slice(curr_buf0);
+
+        let has_prev = y > 0;
+        let has_next = y + 1 < h;
+        let neighbor_has_alpha = row_has_alpha[y]
+            || (has_prev && row_has_alpha[y - 1])
+            || (has_next && row_has_alpha[y + 1]);
+
+        if !row_has_zero[y] || !neighbor_has_alpha {
+            if row_has_zero[y] {
+                row_has_unfilled[y] = true;
+                any_unfilled_global = true;
             }
-            let x_min = x.saturating_sub(1);
-            let x_max = (x + 1).min(w - 1);
+            continue;
+        }
 
-            let mut sum_r: u32 = 0;
-            let mut sum_g: u32 = 0;
-            let mut sum_b: u32 = 0;
-            let mut weight: u32 = 0;
+        let curr_m0 = &mask_0[y * w..(y + 1) * w];
+        let m1_row = &mut mask_1[y * w..(y + 1) * w];
+        let prev = if has_prev {
+            Some((
+                &buf0[(y - 1) * row_bytes..row_byte_start],
+                &mask_0[(y - 1) * w..y * w],
+            ))
+        } else {
+            None
+        };
+        let next = if has_next {
+            Some((
+                &buf0[row_byte_end..row_byte_end + row_bytes],
+                &mask_0[(y + 1) * w..(y + 2) * w],
+            ))
+        } else {
+            None
+        };
 
-            for ny in y_min..=y_max {
-                let row_base = ny * w;
-                for nx in x_min..=x_max {
-                    if nx == x && ny == y {
-                        continue;
-                    }
-                    let q = row_base + nx;
-                    if mask_0[q] == 1 {
-                        let q_off = q * 4;
-                        let a_q = buf0[q_off + 3] as u32;
-                        sum_r += (buf0[q_off] as u32) * a_q;
-                        sum_g += (buf0[q_off + 1] as u32) * a_q;
-                        sum_b += (buf0[q_off + 2] as u32) * a_q;
-                        weight += a_q;
-                    }
+        let mut any_p1 = false;
+        let mut any_unfilled = false;
+
+        // Left boundary pixel: x == 0
+        if curr_m0[0] == 0 {
+            let mut sum_r = 0u32;
+            let mut sum_g = 0u32;
+            let mut sum_b = 0u32;
+            let mut weight = 0u32;
+            if let Some((pb, pm)) = prev {
+                accum_pass1_neighbor(pb, pm, 0, &mut sum_r, &mut sum_g, &mut sum_b, &mut weight);
+                if w > 1 {
+                    accum_pass1_neighbor(pb, pm, 1, &mut sum_r, &mut sum_g, &mut sum_b, &mut weight);
                 }
             }
+            if w > 1 {
+                accum_pass1_neighbor(
+                    curr_buf0,
+                    curr_m0,
+                    1,
+                    &mut sum_r,
+                    &mut sum_g,
+                    &mut sum_b,
+                    &mut weight,
+                );
+            }
+            if let Some((nb, nm)) = next {
+                accum_pass1_neighbor(nb, nm, 0, &mut sum_r, &mut sum_g, &mut sum_b, &mut weight);
+                if w > 1 {
+                    accum_pass1_neighbor(nb, nm, 1, &mut sum_r, &mut sum_g, &mut sum_b, &mut weight);
+                }
+            }
+            write_pass1_pixel(
+                dst_row,
+                m1_row,
+                0,
+                sum_r,
+                sum_g,
+                sum_b,
+                weight,
+                &mut any_p1,
+                &mut any_unfilled,
+            );
+        }
 
-            if weight > 0 {
-                let half = weight / 2;
-                let p_off = p * 4;
-                buf1[p_off] = ((sum_r + half) / weight) as u8;
-                buf1[p_off + 1] = ((sum_g + half) / weight) as u8;
-                buf1[p_off + 2] = ((sum_b + half) / weight) as u8;
-                buf1[p_off + 3] = 0;
-                mask_1[p] = 1;
+        // Interior pixels: 1..(w - 1) with no horizontal bounds checks
+        if w > 2 {
+            for x in 1..(w - 1) {
+                if curr_m0[x] != 0 {
+                    continue;
+                }
+                let mut sum_r = 0u32;
+                let mut sum_g = 0u32;
+                let mut sum_b = 0u32;
+                let mut weight = 0u32;
+                if let Some((pb, pm)) = prev {
+                    accum_pass1_neighbor(pb, pm, x - 1, &mut sum_r, &mut sum_g, &mut sum_b, &mut weight);
+                    accum_pass1_neighbor(pb, pm, x, &mut sum_r, &mut sum_g, &mut sum_b, &mut weight);
+                    accum_pass1_neighbor(pb, pm, x + 1, &mut sum_r, &mut sum_g, &mut sum_b, &mut weight);
+                }
+                accum_pass1_neighbor(
+                    curr_buf0,
+                    curr_m0,
+                    x - 1,
+                    &mut sum_r,
+                    &mut sum_g,
+                    &mut sum_b,
+                    &mut weight,
+                );
+                accum_pass1_neighbor(
+                    curr_buf0,
+                    curr_m0,
+                    x + 1,
+                    &mut sum_r,
+                    &mut sum_g,
+                    &mut sum_b,
+                    &mut weight,
+                );
+                if let Some((nb, nm)) = next {
+                    accum_pass1_neighbor(nb, nm, x - 1, &mut sum_r, &mut sum_g, &mut sum_b, &mut weight);
+                    accum_pass1_neighbor(nb, nm, x, &mut sum_r, &mut sum_g, &mut sum_b, &mut weight);
+                    accum_pass1_neighbor(nb, nm, x + 1, &mut sum_r, &mut sum_g, &mut sum_b, &mut weight);
+                }
+                write_pass1_pixel(
+                    dst_row,
+                    m1_row,
+                    x,
+                    sum_r,
+                    sum_g,
+                    sum_b,
+                    weight,
+                    &mut any_p1,
+                    &mut any_unfilled,
+                );
             }
         }
+
+        // Right boundary pixel: x == w - 1 (when w > 1)
+        if w > 1 {
+            let x = w - 1;
+            if curr_m0[x] == 0 {
+                let mut sum_r = 0u32;
+                let mut sum_g = 0u32;
+                let mut sum_b = 0u32;
+                let mut weight = 0u32;
+                if let Some((pb, pm)) = prev {
+                    accum_pass1_neighbor(pb, pm, x - 1, &mut sum_r, &mut sum_g, &mut sum_b, &mut weight);
+                    accum_pass1_neighbor(pb, pm, x, &mut sum_r, &mut sum_g, &mut sum_b, &mut weight);
+                }
+                accum_pass1_neighbor(
+                    curr_buf0,
+                    curr_m0,
+                    x - 1,
+                    &mut sum_r,
+                    &mut sum_g,
+                    &mut sum_b,
+                    &mut weight,
+                );
+                if let Some((nb, nm)) = next {
+                    accum_pass1_neighbor(nb, nm, x - 1, &mut sum_r, &mut sum_g, &mut sum_b, &mut weight);
+                    accum_pass1_neighbor(nb, nm, x, &mut sum_r, &mut sum_g, &mut sum_b, &mut weight);
+                }
+                write_pass1_pixel(
+                    dst_row,
+                    m1_row,
+                    x,
+                    sum_r,
+                    sum_g,
+                    sum_b,
+                    weight,
+                    &mut any_p1,
+                    &mut any_unfilled,
+                );
+            }
+        }
+
+        row_has_p1[y] = any_p1;
+        row_has_unfilled[y] = any_unfilled;
+        if any_p1 {
+            any_p1_global = true;
+        }
+        if any_unfilled {
+            any_unfilled_global = true;
+        }
+    }
+
+    // If Pass 1 left zero unfilled pixels (or zero Pass-1 donors exist), Pass 2 is an exact no-op.
+    if !any_p1_global || !any_unfilled_global {
+        return (buf1, true);
     }
 
     // Step B - Pass 2 (Distance 2, Ping-Pong Separate Buffer):
     // Read strictly from finished buf1 and mask_1; write ONLY to separate buf2.
-    let mut buf2 = buf1.clone();
+    let mut buf2 = vec![0u8; total_rgba_bytes];
 
     for y in 0..h {
-        let y_min = y.saturating_sub(1);
-        let y_max = (y + 1).min(h - 1);
-        for x in 0..w {
-            let p = y * w + x;
-            if mask_0[p] != 0 || mask_1[p] != 0 {
-                continue;
-            }
-            let x_min = x.saturating_sub(1);
-            let x_max = (x + 1).min(w - 1);
+        let row_byte_start = y * row_bytes;
+        let row_byte_end = row_byte_start + row_bytes;
+        let curr_buf1 = &buf1[row_byte_start..row_byte_end];
+        let dst_row = &mut buf2[row_byte_start..row_byte_end];
+        dst_row.copy_from_slice(curr_buf1);
 
-            let mut sum_r: u32 = 0;
-            let mut sum_g: u32 = 0;
-            let mut sum_b: u32 = 0;
-            let mut count: u32 = 0;
+        let has_prev = y > 0;
+        let has_next = y + 1 < h;
+        let neighbor_has_p1 = row_has_p1[y]
+            || (has_prev && row_has_p1[y - 1])
+            || (has_next && row_has_p1[y + 1]);
 
-            for ny in y_min..=y_max {
-                let row_base = ny * w;
-                for nx in x_min..=x_max {
-                    if nx == x && ny == y {
-                        continue;
-                    }
-                    let q = row_base + nx;
-                    if mask_1[q] == 1 {
-                        let q_off = q * 4;
-                        sum_r += buf1[q_off] as u32;
-                        sum_g += buf1[q_off + 1] as u32;
-                        sum_b += buf1[q_off + 2] as u32;
-                        count += 1;
-                    }
+        if !row_has_unfilled[y] || !neighbor_has_p1 {
+            continue;
+        }
+
+        let curr_m0 = &mask_0[y * w..(y + 1) * w];
+        let curr_m1 = &mask_1[y * w..(y + 1) * w];
+        let prev = if has_prev {
+            Some((
+                &buf1[(y - 1) * row_bytes..row_byte_start],
+                &mask_1[(y - 1) * w..y * w],
+            ))
+        } else {
+            None
+        };
+        let next = if has_next {
+            Some((
+                &buf1[row_byte_end..row_byte_end + row_bytes],
+                &mask_1[(y + 1) * w..(y + 2) * w],
+            ))
+        } else {
+            None
+        };
+
+        // Left boundary pixel: x == 0
+        if curr_m0[0] == 0 && curr_m1[0] == 0 {
+            let mut sum_r = 0u32;
+            let mut sum_g = 0u32;
+            let mut sum_b = 0u32;
+            let mut count = 0u32;
+            if let Some((pb, pm)) = prev {
+                accum_pass2_neighbor(pb, pm, 0, &mut sum_r, &mut sum_g, &mut sum_b, &mut count);
+                if w > 1 {
+                    accum_pass2_neighbor(pb, pm, 1, &mut sum_r, &mut sum_g, &mut sum_b, &mut count);
                 }
             }
+            if w > 1 {
+                accum_pass2_neighbor(
+                    curr_buf1,
+                    curr_m1,
+                    1,
+                    &mut sum_r,
+                    &mut sum_g,
+                    &mut sum_b,
+                    &mut count,
+                );
+            }
+            if let Some((nb, nm)) = next {
+                accum_pass2_neighbor(nb, nm, 0, &mut sum_r, &mut sum_g, &mut sum_b, &mut count);
+                if w > 1 {
+                    accum_pass2_neighbor(nb, nm, 1, &mut sum_r, &mut sum_g, &mut sum_b, &mut count);
+                }
+            }
+            write_pass2_pixel(dst_row, 0, sum_r, sum_g, sum_b, count);
+        }
 
-            if count > 0 {
-                let half = count / 2;
-                let p_off = p * 4;
-                buf2[p_off] = ((sum_r + half) / count) as u8;
-                buf2[p_off + 1] = ((sum_g + half) / count) as u8;
-                buf2[p_off + 2] = ((sum_b + half) / count) as u8;
-                buf2[p_off + 3] = 0;
+        // Interior pixels: 1..(w - 1) with no horizontal bounds checks
+        if w > 2 {
+            for x in 1..(w - 1) {
+                if curr_m0[x] != 0 || curr_m1[x] != 0 {
+                    continue;
+                }
+                let mut sum_r = 0u32;
+                let mut sum_g = 0u32;
+                let mut sum_b = 0u32;
+                let mut count = 0u32;
+                if let Some((pb, pm)) = prev {
+                    accum_pass2_neighbor(pb, pm, x - 1, &mut sum_r, &mut sum_g, &mut sum_b, &mut count);
+                    accum_pass2_neighbor(pb, pm, x, &mut sum_r, &mut sum_g, &mut sum_b, &mut count);
+                    accum_pass2_neighbor(pb, pm, x + 1, &mut sum_r, &mut sum_g, &mut sum_b, &mut count);
+                }
+                accum_pass2_neighbor(
+                    curr_buf1,
+                    curr_m1,
+                    x - 1,
+                    &mut sum_r,
+                    &mut sum_g,
+                    &mut sum_b,
+                    &mut count,
+                );
+                accum_pass2_neighbor(
+                    curr_buf1,
+                    curr_m1,
+                    x + 1,
+                    &mut sum_r,
+                    &mut sum_g,
+                    &mut sum_b,
+                    &mut count,
+                );
+                if let Some((nb, nm)) = next {
+                    accum_pass2_neighbor(nb, nm, x - 1, &mut sum_r, &mut sum_g, &mut sum_b, &mut count);
+                    accum_pass2_neighbor(nb, nm, x, &mut sum_r, &mut sum_g, &mut sum_b, &mut count);
+                    accum_pass2_neighbor(nb, nm, x + 1, &mut sum_r, &mut sum_g, &mut sum_b, &mut count);
+                }
+                write_pass2_pixel(dst_row, x, sum_r, sum_g, sum_b, count);
+            }
+        }
+
+        // Right boundary pixel: x == w - 1 (when w > 1)
+        if w > 1 {
+            let x = w - 1;
+            if curr_m0[x] == 0 && curr_m1[x] == 0 {
+                let mut sum_r = 0u32;
+                let mut sum_g = 0u32;
+                let mut sum_b = 0u32;
+                let mut count = 0u32;
+                if let Some((pb, pm)) = prev {
+                    accum_pass2_neighbor(pb, pm, x - 1, &mut sum_r, &mut sum_g, &mut sum_b, &mut count);
+                    accum_pass2_neighbor(pb, pm, x, &mut sum_r, &mut sum_g, &mut sum_b, &mut count);
+                }
+                accum_pass2_neighbor(
+                    curr_buf1,
+                    curr_m1,
+                    x - 1,
+                    &mut sum_r,
+                    &mut sum_g,
+                    &mut sum_b,
+                    &mut count,
+                );
+                if let Some((nb, nm)) = next {
+                    accum_pass2_neighbor(nb, nm, x - 1, &mut sum_r, &mut sum_g, &mut sum_b, &mut count);
+                    accum_pass2_neighbor(nb, nm, x, &mut sum_r, &mut sum_g, &mut sum_b, &mut count);
+                }
+                write_pass2_pixel(dst_row, x, sum_r, sum_g, sum_b, count);
             }
         }
     }
@@ -304,13 +749,28 @@ pub fn ai_safe_flatten_and_downscale(
     let w = width as usize;
     let h = height as usize;
     let bg = opts.background_rgb;
+    let bg0 = bg[0] as u32;
+    let bg1 = bg[1] as u32;
+    let bg2 = bg[2] as u32;
 
     let mut rgb = vec![0u8; w * h * 3];
     for (src, dst) in rgba.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
         let a = src[3];
-        dst[0] = composite_channel(src[0], bg[0], a);
-        dst[1] = composite_channel(src[1], bg[1], a);
-        dst[2] = composite_channel(src[2], bg[2], a);
+        if a == 255 {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+        } else if a == 0 {
+            dst[0] = bg[0];
+            dst[1] = bg[1];
+            dst[2] = bg[2];
+        } else {
+            let a_u = a as u32;
+            let inv_a = 255 - a_u;
+            dst[0] = ((src[0] as u32 * a_u + bg0 * inv_a + 127) / 255) as u8;
+            dst[1] = ((src[1] as u32 * a_u + bg1 * inv_a + 127) / 255) as u8;
+            dst[2] = ((src[2] as u32 * a_u + bg2 * inv_a + 127) / 255) as u8;
+        }
     }
 
     let max_w = opts.max_width.unwrap_or(u32::MAX).max(1);

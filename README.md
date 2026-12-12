@@ -4,6 +4,7 @@
 
 - Live browser testbench: [https://imagecompressorjs.github.io/image-xray/](https://imagecompressorjs.github.io/image-xray/)
 - Single-worker browser benchmark: [https://imagecompressorjs.github.io/image-xray/bench.html](https://imagecompressorjs.github.io/image-xray/bench.html)
+- Security policy: [SECURITY.md](./SECURITY.md)
 
 ## What It Does / What It Does Not Do
 
@@ -133,9 +134,11 @@ All `MvfError::code()` values and `InspectReport.findings[].code` entries share 
 | Single-Pass `design_clean` Median (`real_camera_jpg`) | 113.70 ms/MP |
 | Global Peak Worker RSS | 278.60 MB |
 
+**Corpus transparency note:** PngSuite (`x*` broken fixtures) and ImageTestSuite intentionally include malformed, truncated, CRC-corrupted, and fuzzed files designed to test fail-closed rejection. The 283 decode/corrupt errors above are expected rejections of intentionally invalid test files rather than engine bugs.
+
 ### Single-Worker Browser WASM (`docs/bench.html`)
 
-Measured in a single Web Worker without `SharedArrayBuffer` on Desktop (Windows 11, AMD Ryzen 3 3200G, Chrome).
+Measured in a single Web Worker without `SharedArrayBuffer` on Desktop (Windows 11, AMD Ryzen 3 3200G, Chrome, `v1.2.0` baseline).
 
 | Input Fixture | Stage | Wall Time | Throughput | Peak WASM Linear Memory | Output Detail |
 | :--- | :--- | ---: | ---: | ---: | :--- |
@@ -150,6 +153,7 @@ Measured in a single Web Worker without `SharedArrayBuffer` on Desktop (Windows 
 
 - \* The 16 MP `preflight` peak (`176.06 MB`) carries the linear memory high-water mark from the prior 8 MP run in the same worker; WebAssembly linear memory grows on demand and does not shrink until the worker terminates.
 - The 31.65 MB and 61.04 MB stored-block synthetic RGBA PNG fixtures represent worst-case uncompressed input weight compared to typical 2-6 MB camera JPEGs.
+- **v1.2.1 SIMD & Hot-Loop Note:** `v1.2.1` enables deterministic fixed-width WASM `simd128` (`-C target-feature=+simd128`, no `relaxed-simd`), `opt-level = 3` for `mvf-core`, zero-work fast paths for opaque and uniform-alpha images, active-row 2-px edge bleed skipping, and a zero-copy 8-bit RGBA PNG decode path. Run the new **8 MP Opaque Photo (JPEG)** preset and refresh v1.2.1 timings for your device directly via [bench.html](https://imagecompressorjs.github.io/image-xray/bench.html) (includes one-click Markdown table export).
 - **Mobile (real device):** run locally via [bench.html](https://imagecompressorjs.github.io/image-xray/bench.html).
 
 ### Reproducing the Gate 3B Benchmark Locally

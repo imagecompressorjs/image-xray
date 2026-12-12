@@ -2,6 +2,21 @@
 
 All notable changes to `mvf` (`mvf-core`, `mvf-wasm`, `mvf-cli`) are documented in this file.
 
+## [1.2.1] - 2026-12-12
+
+### Added
+- **Deterministic WASM `simd128` Build**: Added `.cargo/config.toml` enabling fixed-width `-C target-feature=+simd128` for `wasm32-unknown-unknown` only (no `relaxed-simd`), set `opt-level = 3` for `mvf-core` under `[profile.wasm-release.package.mvf-core]`, and configured `wasm-opt` (`-O3 --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int`) for both `release` and `custom` `wasm-pack` profiles.
+- **Realistic JPEG Benchmark Preset & Copy Summary (`docs/bench.html`)**: Added an **8 MP Opaque Photo (3840 x 2160 JPEG)** preset in `bench-worker.js` (deterministic seeded photographic scene encoded via `OffscreenCanvas` at quality `0.85` with a deterministic pure-JS baseline JPEG fallback) and a **Copy Summary** button exporting all completed runs as a Markdown table with browser UA, timestamp, and WASM linear memory note.
+- **Security Policy (`SECURITY.md`)**: Added root `SECURITY.md` with supported versions (`1.2.x`), private GitHub Security Advisory reporting instructions, and a 5-business-day acknowledgment window.
+- **Bit-Exactness Regression Test**: Added `test_2px_edge_bleed_matches_naive_reference_bit_for_bit` in `crates/mvf-core/tests/suite.rs` verifying the optimized 2-px edge bleed against a brute-force reference implementation across opaque, all-transparent, semi-transparent, narrow (`1x1`, `1x7`, `7x1`, `2x2`), corner, and 2-px boundary patterns.
+
+### Changed
+- **Hot-Loop Optimizations (`mvf-core`)**:
+  - `transform.rs`: Added zero-work fast paths in `design_clean_scrub_and_bleed` (skipping Step A and Step B completely when `zero_alpha_pixel_count == 0`, and skipping Step B when all pixels have `alpha == 0`), active-row/border bleed skipping via compact row flags (`row_has_alpha`, `row_has_zero`, `row_has_p1`, `row_has_unfilled`), row pre-slicing with horizontal edge splitting (`x == 0`, `1..(w - 1)`, `x == w - 1`), slice-based `chunks_exact` / `chunks_exact_mut` iteration across EXIF orientation baking, pixel inspection, and AI-safe RGB flattening. 100% bit-identical to v1.2.0.
+  - `decode.rs`: Added a zero-copy fast path for 8-bit Color Type 6 RGBA PNGs when row stride matches tightly packed RGBA output, and converted pixel-expansion loops to slice-based `chunks_exact` / `chunks_exact_mut` iteration.
+- **Clinical Paper & Radiograph Static Site (`docs/`)**: Upgraded `docs/index.html`, `docs/bench.html`, `docs/style.css`, `docs/app.js`, and `docs/image-xray-pipeline.svg` with a Light-first Clinical Paper theme and Dark Radiograph theme toggle (persisted in `localStorage` with zero FOUC), 4-link sticky navigation, Quick Start directly below the live tool, live `0 bytes uploaded` privacy cue, subtle checkerboard dropzone background, one-shot preview scan-line sweep (disabled under `prefers-reduced-motion`), responsive `.table-wrap` containers, and Gate 3B corpus transparency notes.
+- **Version Bump**: Bumped workspace crate versions (`mvf-core`, `mvf-wasm`, `mvf-cli`) to `1.2.1`. Report `schema_version` remains `"1.2.0"`.
+
 ## [1.2.0] - 2026-12-10
 
 ### Added

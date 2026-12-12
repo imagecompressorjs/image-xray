@@ -154,6 +154,21 @@ fn decode_png(
         .checked_mul(h)
         .and_then(|p| p.checked_mul(4))
         .ok_or_else(|| MvfError::DecodeError("RGBA buffer size overflow".to_string()))?;
+
+    // Zero-copy fast path: 8-bit RGBA PNG with packed stride already matches straight RGBA layout.
+    if color_type == png::ColorType::Rgba
+        && bit_depth == png::BitDepth::Eight
+        && stride == expected_row_bytes
+        && raw_buf.len() == rgba_len
+    {
+        return Ok(DecodedImage {
+            width,
+            height,
+            rgba: raw_buf,
+            input_was_cmyk: false,
+        });
+    }
+
     let mut rgba = vec![0u8; rgba_len];
 
     match (color_type, bit_depth) {
@@ -166,15 +181,14 @@ fn decode_png(
             for y in 0..h {
                 let row = &raw_buf[y * stride..y * stride + expected_row_bytes];
                 let dst_row = &mut rgba[y * w * 4..(y + 1) * w * 4];
-                for x in 0..w {
+                for (x, dst_px) in dst_row.chunks_exact_mut(4).enumerate() {
                     let raw_sample = extract_packed_sample(row, x, bd);
                     let g = scale_subbyte_gray(raw_sample, bd);
                     let a = if key == Some(raw_sample as u16) { 0 } else { 255 };
-                    let off = x * 4;
-                    dst_row[off] = g;
-                    dst_row[off + 1] = g;
-                    dst_row[off + 2] = g;
-                    dst_row[off + 3] = a;
+                    dst_px[0] = g;
+                    dst_px[1] = g;
+                    dst_px[2] = g;
+                    dst_px[3] = a;
                 }
             }
         }
@@ -185,14 +199,20 @@ fn decode_png(
             for y in 0..h {
                 let row = &raw_buf[y * stride..y * stride + expected_row_bytes];
                 let dst_row = &mut rgba[y * w * 4..(y + 1) * w * 4];
-                for x in 0..w {
-                    let g = row[x];
-                    let a = if key == Some(g as u16) { 0 } else { 255 };
-                    let off = x * 4;
-                    dst_row[off] = g;
-                    dst_row[off + 1] = g;
-                    dst_row[off + 2] = g;
-                    dst_row[off + 3] = a;
+                if let Some(k) = key {
+                    for (&g, dst_px) in row.iter().zip(dst_row.chunks_exact_mut(4)) {
+                        dst_px[0] = g;
+                        dst_px[1] = g;
+                        dst_px[2] = g;
+                        dst_px[3] = if k == g as u16 { 0 } else { 255 };
+                    }
+                } else {
+                    for (&g, dst_px) in row.iter().zip(dst_row.chunks_exact_mut(4)) {
+                        dst_px[0] = g;
+                        dst_px[1] = g;
+                        dst_px[2] = g;
+                        dst_px[3] = 255;
+                    }
                 }
             }
         }
@@ -203,15 +223,14 @@ fn decode_png(
             for y in 0..h {
                 let row = &raw_buf[y * stride..y * stride + expected_row_bytes];
                 let dst_row = &mut rgba[y * w * 4..(y + 1) * w * 4];
-                for x in 0..w {
-                    let raw16 = u16::from_be_bytes([row[x * 2], row[x * 2 + 1]]);
+                for (src_px, dst_px) in row.chunks_exact(2).zip(dst_row.chunks_exact_mut(4)) {
+                    let raw16 = u16::from_be_bytes([src_px[0], src_px[1]]);
                     let g = round_u16_to_u8(raw16);
                     let a = if key == Some(raw16) { 0 } else { 255 };
-                    let off = x * 4;
-                    dst_row[off] = g;
-                    dst_row[off + 1] = g;
-                    dst_row[off + 2] = g;
-                    dst_row[off + 3] = a;
+                    dst_px[0] = g;
+                    dst_px[1] = g;
+                    dst_px[2] = g;
+                    dst_px[3] = a;
                 }
             }
         }
@@ -227,20 +246,27 @@ fn decode_png(
             for y in 0..h {
                 let row = &raw_buf[y * stride..y * stride + expected_row_bytes];
                 let dst_row = &mut rgba[y * w * 4..(y + 1) * w * 4];
-                for x in 0..w {
-                    let r = row[x * 3];
-                    let g = row[x * 3 + 1];
-                    let b = row[x * 3 + 2];
-                    let a = if key == Some((r as u16, g as u16, b as u16)) {
-                        0
-                    } else {
-                        255
-                    };
-                    let off = x * 4;
-                    dst_row[off] = r;
-                    dst_row[off + 1] = g;
-                    dst_row[off + 2] = b;
-                    dst_row[off + 3] = a;
+                if let Some(k) = key {
+                    for (src_px, dst_px) in row.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
+                        let r = src_px[0];
+                        let g = src_px[1];
+                        let b = src_px[2];
+                        dst_px[0] = r;
+                        dst_px[1] = g;
+                        dst_px[2] = b;
+                        dst_px[3] = if k == (r as u16, g as u16, b as u16) {
+                            0
+                        } else {
+                            255
+                        };
+                    }
+                } else {
+                    for (src_px, dst_px) in row.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
+                        dst_px[0] = src_px[0];
+                        dst_px[1] = src_px[1];
+                        dst_px[2] = src_px[2];
+                        dst_px[3] = 255;
+                    }
                 }
             }
         }
@@ -255,16 +281,15 @@ fn decode_png(
             for y in 0..h {
                 let row = &raw_buf[y * stride..y * stride + expected_row_bytes];
                 let dst_row = &mut rgba[y * w * 4..(y + 1) * w * 4];
-                for x in 0..w {
-                    let r16 = u16::from_be_bytes([row[x * 6], row[x * 6 + 1]]);
-                    let g16 = u16::from_be_bytes([row[x * 6 + 2], row[x * 6 + 3]]);
-                    let b16 = u16::from_be_bytes([row[x * 6 + 4], row[x * 6 + 5]]);
+                for (src_px, dst_px) in row.chunks_exact(6).zip(dst_row.chunks_exact_mut(4)) {
+                    let r16 = u16::from_be_bytes([src_px[0], src_px[1]]);
+                    let g16 = u16::from_be_bytes([src_px[2], src_px[3]]);
+                    let b16 = u16::from_be_bytes([src_px[4], src_px[5]]);
                     let a = if key == Some((r16, g16, b16)) { 0 } else { 255 };
-                    let off = x * 4;
-                    dst_row[off] = round_u16_to_u8(r16);
-                    dst_row[off + 1] = round_u16_to_u8(g16);
-                    dst_row[off + 2] = round_u16_to_u8(b16);
-                    dst_row[off + 3] = a;
+                    dst_px[0] = round_u16_to_u8(r16);
+                    dst_px[1] = round_u16_to_u8(g16);
+                    dst_px[2] = round_u16_to_u8(b16);
+                    dst_px[3] = a;
                 }
             }
         }
@@ -282,7 +307,7 @@ fn decode_png(
             for y in 0..h {
                 let row = &raw_buf[y * stride..y * stride + expected_row_bytes];
                 let dst_row = &mut rgba[y * w * 4..(y + 1) * w * 4];
-                for x in 0..w {
+                for (x, dst_px) in dst_row.chunks_exact_mut(4).enumerate() {
                     let idx = if bd == 8 {
                         row[x] as usize
                     } else {
@@ -300,12 +325,11 @@ fn decode_png(
                     } else {
                         255
                     };
-                    let off = x * 4;
                     // Preserve original palette RGB even when alpha == 0 so X-Ray detects it.
-                    dst_row[off] = pal[pal_off];
-                    dst_row[off + 1] = pal[pal_off + 1];
-                    dst_row[off + 2] = pal[pal_off + 2];
-                    dst_row[off + 3] = a;
+                    dst_px[0] = pal[pal_off];
+                    dst_px[1] = pal[pal_off + 1];
+                    dst_px[2] = pal[pal_off + 2];
+                    dst_px[3] = a;
                 }
             }
         }
@@ -314,14 +338,13 @@ fn decode_png(
             for y in 0..h {
                 let row = &raw_buf[y * stride..y * stride + expected_row_bytes];
                 let dst_row = &mut rgba[y * w * 4..(y + 1) * w * 4];
-                for x in 0..w {
-                    let g = row[x * 2];
-                    let a = row[x * 2 + 1];
-                    let off = x * 4;
-                    dst_row[off] = g;
-                    dst_row[off + 1] = g;
-                    dst_row[off + 2] = g;
-                    dst_row[off + 3] = a;
+                for (src_px, dst_px) in row.chunks_exact(2).zip(dst_row.chunks_exact_mut(4)) {
+                    let g = src_px[0];
+                    let a = src_px[1];
+                    dst_px[0] = g;
+                    dst_px[1] = g;
+                    dst_px[2] = g;
+                    dst_px[3] = a;
                 }
             }
         }
@@ -329,16 +352,15 @@ fn decode_png(
             for y in 0..h {
                 let row = &raw_buf[y * stride..y * stride + expected_row_bytes];
                 let dst_row = &mut rgba[y * w * 4..(y + 1) * w * 4];
-                for x in 0..w {
-                    let g16 = u16::from_be_bytes([row[x * 4], row[x * 4 + 1]]);
-                    let a16 = u16::from_be_bytes([row[x * 4 + 2], row[x * 4 + 3]]);
+                for (src_px, dst_px) in row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    let g16 = u16::from_be_bytes([src_px[0], src_px[1]]);
+                    let a16 = u16::from_be_bytes([src_px[2], src_px[3]]);
                     let g = round_u16_to_u8(g16);
                     let a = round_u16_to_u8(a16);
-                    let off = x * 4;
-                    dst_row[off] = g;
-                    dst_row[off + 1] = g;
-                    dst_row[off + 2] = g;
-                    dst_row[off + 3] = a;
+                    dst_px[0] = g;
+                    dst_px[1] = g;
+                    dst_px[2] = g;
+                    dst_px[3] = a;
                 }
             }
         }
@@ -354,16 +376,15 @@ fn decode_png(
             for y in 0..h {
                 let row = &raw_buf[y * stride..y * stride + expected_row_bytes];
                 let dst_row = &mut rgba[y * w * 4..(y + 1) * w * 4];
-                for x in 0..w {
-                    let r16 = u16::from_be_bytes([row[x * 8], row[x * 8 + 1]]);
-                    let g16 = u16::from_be_bytes([row[x * 8 + 2], row[x * 8 + 3]]);
-                    let b16 = u16::from_be_bytes([row[x * 8 + 4], row[x * 8 + 5]]);
-                    let a16 = u16::from_be_bytes([row[x * 8 + 6], row[x * 8 + 7]]);
-                    let off = x * 4;
-                    dst_row[off] = round_u16_to_u8(r16);
-                    dst_row[off + 1] = round_u16_to_u8(g16);
-                    dst_row[off + 2] = round_u16_to_u8(b16);
-                    dst_row[off + 3] = round_u16_to_u8(a16);
+                for (src_px, dst_px) in row.chunks_exact(8).zip(dst_row.chunks_exact_mut(4)) {
+                    let r16 = u16::from_be_bytes([src_px[0], src_px[1]]);
+                    let g16 = u16::from_be_bytes([src_px[2], src_px[3]]);
+                    let b16 = u16::from_be_bytes([src_px[4], src_px[5]]);
+                    let a16 = u16::from_be_bytes([src_px[6], src_px[7]]);
+                    dst_px[0] = round_u16_to_u8(r16);
+                    dst_px[1] = round_u16_to_u8(g16);
+                    dst_px[2] = round_u16_to_u8(b16);
+                    dst_px[3] = round_u16_to_u8(a16);
                 }
             }
         }
